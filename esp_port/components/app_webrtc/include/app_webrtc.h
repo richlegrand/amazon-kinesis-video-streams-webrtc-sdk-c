@@ -370,7 +370,18 @@ typedef struct {
     uint32_t peer_rwnd;  /* what the peer will take; near zero when it has
                             stopped reading */
     uint32_t quiet_ms;   /* since the peer last sent anything, acks included */
+    uint32_t ack_wait_ms; /* how long sent data has waited with the peer's
+                             cumulative ack not moving; 0 when nothing is
+                             outstanding. quiet_ms can be small while this
+                             grows without bound: a peer whose own traffic
+                             arrives while none of ours reaches it. */
 } app_webrtc_link_t;
+
+/* A session whose data has gone unacknowledged this long is dead, however
+ * much the peer is still sending: nothing of ours has reached it for half a
+ * minute. Callers close it, so the browser's reconnect starts. See
+ * ack_wait_ms. */
+#define APP_WEBRTC_ACK_DEAD_MS 30000
 
 /**
  * @brief Read the link under @p pDataChannel, the channel of @p peer_id.

@@ -1528,13 +1528,13 @@ static WEBRTC_STATUS kvs_pc_set_send_buffer(void *pDataChannel, int bytes)
 }
 
 static WEBRTC_STATUS kvs_pc_get_link(void *pDataChannel, uint32_t *buffered, uint32_t *sndbuf,
-                                     uint32_t *peer_rwnd, uint32_t *quiet_ms)
+                                     uint32_t *peer_rwnd, uint32_t *quiet_ms, uint32_t *ack_wait_ms)
 {
     if (pDataChannel == NULL) {
         return WEBRTC_STATUS_NULL_ARG;
     }
     return (dataChannelGetLink((PRtcDataChannel) pDataChannel, buffered, sndbuf, peer_rwnd,
-                               quiet_ms) == STATUS_SUCCESS)
+                               quiet_ms, ack_wait_ms) == STATUS_SUCCESS)
                ? WEBRTC_STATUS_SUCCESS : WEBRTC_STATUS_INVALID_OPERATION;
 }
 

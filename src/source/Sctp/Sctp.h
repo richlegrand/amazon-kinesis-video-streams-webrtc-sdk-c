@@ -181,6 +181,19 @@ extern "C" {
  * about 12% of the payload per packet on a LAN, which is the price of
  * working on every path rather than the fastest one. */
 #define SCTP_MTU                         1200
+
+/* Outbound DATA packets remembered for the no-progress report. */
+#define SCTP_OUT_RING_SIZE               32
+
+/* How long data may sit unacknowledged before the no-progress report is
+ * logged. The decision to close is the caller's (APP_WEBRTC_ACK_DEAD_MS);
+ * this only says so early, with the numbers, while the session is still
+ * there to describe. */
+#define SCTP_NO_PROGRESS_REPORT_MS       5000
+
+/* CONFIG_BITBANG_TEST_WEDGE_AFTER_S: outbound packets above this size are
+ * dropped, the shape of the 2026-11-15 stall. */
+#define SCTP_TEST_WEDGE_BYTES            600
 #define SCTP_ASSOCIATION_DEFAULT_PORT    5000
 #define SCTP_DCEP_HEADER_LENGTH          12
 #define SCTP_DCEP_LABEL_LEN_OFFSET       8
@@ -264,6 +277,41 @@ typedef struct {
     UINT32 srttMinCurMs;
     UINT32 srttMinPrevMs;
     INT64 srttWindowStartUs;
+
+    /* Whether the peer is acknowledging what we send, read off the packets
+     * themselves (sctpTrackOutbound, sctpTrackInbound): the highest DATA TSN
+     * sent, the peer's cumulative TSN ack, and when that last moved.
+     *
+     * lastInboundUs cannot tell this. On 2026-11-15 an S3-EYE session sat for
+     * hours with 22 chunks unacknowledged and the send buffer full, while the
+     * browser's own small requests, its SACKs and its heartbeats kept
+     * arriving: inbound was never quiet, so everything that judged the peer
+     * by it kept the session, and usrsctp's error count reset on every
+     * heartbeat ack, so it never aborted either. "Is anything I sent getting
+     * through" is the question, and only the cumulative ack answers it.
+     *
+     * 32-bit fields, each written by one side (outbound under the association
+     * lock, inbound on connListener) and read anywhere; a stale read costs a
+     * millisecond of accuracy, not correctness. Times are esp_timer ms. */
+    volatile UINT32 ackSentHigh;
+    volatile UINT32 ackCum;
+    volatile UINT32 ackProgressMs;
+    volatile BOOL ackSeen;
+
+    /* The last outbound packets that carried DATA, for the stall report: the
+     * size of the packet holding the first unacknowledged TSN, and whether it
+     * has been retransmitted, says whether only large packets are being lost.
+     * Diagnostic, written without a lock. */
+    struct {
+        UINT32 tsnFirst;
+        UINT32 tsnLast;
+        UINT16 len;
+        UINT8 retrans;
+    } outRing[SCTP_OUT_RING_SIZE];
+    volatile UINT32 outRingNext;
+    UINT32 stallReportedMs;
+
+    INT64 createdUs;
 } SctpSession, *PSctpSession;
 
 STATUS initSctpSession();
@@ -272,7 +320,7 @@ STATUS createSctpSession(PSctpSessionCallbacks, PSctpSession*);
 STATUS freeSctpSession(PSctpSession*);
 STATUS putSctpPacket(PSctpSession, PBYTE, UINT32);
 STATUS sctpSessionGetStats(PSctpSession, PUINT32, PUINT32, PUINT32, PUINT32, PUINT32);
-STATUS sctpSessionGetLink(PSctpSession, PUINT32, PUINT32, PUINT32, PUINT32);
+STATUS sctpSessionGetLink(PSctpSession, PUINT32, PUINT32, PUINT32, PUINT32, PUINT32);
 STATUS sctpSessionWriteMessage(PSctpSession, UINT32, BOOL, PBYTE, UINT32, PRtcDataChannelInit);
 STATUS sctpSessionSetSendBuffer(PSctpSession, INT32);
 STATUS sctpSessionWriteDcep(PSctpSession, UINT32, PCHAR, UINT32, PRtcDataChannelInit);

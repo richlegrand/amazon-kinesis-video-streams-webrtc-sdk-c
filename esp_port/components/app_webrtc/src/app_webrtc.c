@@ -3005,7 +3005,7 @@ WEBRTC_STATUS app_webrtc_get_link(const char *peer_id, void *pDataChannel, app_w
         return WEBRTC_STATUS_INVALID_OPERATION;     /* every slot busy; try later */
     }
     WEBRTC_STATUS st = gWebRtcAppConfig.peer_connection_if->get_link(
-        pDataChannel, &out->buffered, &out->sndbuf, &out->peer_rwnd, &out->quiet_ms);
+        pDataChannel, &out->buffered, &out->sndbuf, &out->peer_rwnd, &out->quiet_ms, &out->ack_wait_ms);
     inflight_exit(inflight);
     return st;
 }

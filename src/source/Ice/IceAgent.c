@@ -2492,6 +2492,19 @@ STATUS iceAgentReadyStateSetup(PIceAgent pIceAgent)
     }
 
     CHK_STATUS(getIpAddrStr(&pIceAgent->pDataSendingIceCandidatePair->local->ipAddress, ipAddrStr, ARRAY_SIZE(ipAddrStr)));
+    /* ESP_LOGI, not DLOGP: the KVS logger is held at WARN in our builds, and
+     * which route a session took is the first question when one of them
+     * stalls while another, a new tab on the same device, does not. */
+    {
+        CHAR remoteStr[KVS_IP_ADDRESS_STRING_BUFFER_LEN] = "?";
+        (VOID) getIpAddrStr(&pIceAgent->pDataSendingIceCandidatePair->remote->ipAddress, remoteStr, ARRAY_SIZE(remoteStr));
+        ESP_LOGI("ice", "selected pair: local %s %s:%u, remote %s %s:%u, rtt %u ms",
+                 iceAgentGetCandidateTypeStr(pIceAgent->pDataSendingIceCandidatePair->local->iceCandidateType), ipAddrStr,
+                 (unsigned) (UINT16) getInt16(pIceAgent->pDataSendingIceCandidatePair->local->ipAddress.port),
+                 iceAgentGetCandidateTypeStr(pIceAgent->pDataSendingIceCandidatePair->remote->iceCandidateType), remoteStr,
+                 (unsigned) (UINT16) getInt16(pIceAgent->pDataSendingIceCandidatePair->remote->ipAddress.port),
+                 (unsigned) (pIceAgent->pDataSendingIceCandidatePair->roundTripTime / HUNDREDS_OF_NANOS_IN_A_MILLISECOND));
+    }
     DLOGP("Selected pair %s_%s, local candidate type: %s. remote candidate type: %s. Round trip time %u ms. Local candidate priority: %u, ice "
           "candidate pair priority: %" PRIu64,
           pIceAgent->pDataSendingIceCandidatePair->local->id, pIceAgent->pDataSendingIceCandidatePair->remote->id,

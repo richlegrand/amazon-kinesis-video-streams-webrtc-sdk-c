@@ -6,6 +6,162 @@
 #include "esp_timer.h"
 #include "../Include_i.h"
 #include "esp_log.h"
+#include "sdkconfig.h"
+
+/* -- acknowledgement progress (Sctp.h, ackSentHigh) ------------------------
+ *
+ * Read from the packets, not asked of usrsctp: SCTP_STATUS gives the count of
+ * unacknowledged chunks but not whether it is the same chunks as a minute
+ * ago, and that is the difference between a slow link and a dead one. An
+ * SCTP packet is a 12-byte common header and then chunks of {type, flags,
+ * length}, each padded to 4 bytes. DATA (0) and I-DATA (64) carry the TSN at
+ * offset 4; SACK (3) and NR-SACK (16) carry the cumulative TSN ack there. */
+
+#define SCTP_CHUNK_DATA    0
+#define SCTP_CHUNK_SACK    3
+#define SCTP_CHUNK_NR_SACK 16
+#define SCTP_CHUNK_IDATA   64
+#define TSN_GT(a, b)       ((INT32) ((UINT32) (a) - (UINT32) (b)) > 0)
+
+static UINT32 nowMs(VOID)
+{
+    return (UINT32) (esp_timer_get_time() / 1000);
+}
+
+static VOID sctpTrackOutbound(PSctpSession s, const BYTE* b, UINT32 n)
+{
+    UINT32 o = 12, first = 0, last = 0;
+    BOOL any = FALSE, retrans = FALSE;
+
+    while (o + 8 <= n) {
+        UINT8 type = b[o];
+        UINT32 len = ((UINT32) b[o + 2] << 8) | b[o + 3];
+        if (len < 4) {
+            break;
+        }
+        if ((type == SCTP_CHUNK_DATA || type == SCTP_CHUNK_IDATA) && len >= 8) {
+            UINT32 tsn = ((UINT32) b[o + 4] << 24) | ((UINT32) b[o + 5] << 16) | ((UINT32) b[o + 6] << 8) | b[o + 7];
+            if (!any) {
+                first = tsn;
+            }
+            last = tsn;
+            any = TRUE;
+            if (!s->ackSeen) {
+                s->ackCum = tsn - 1;
+                s->ackSentHigh = tsn - 1;
+                s->ackProgressMs = nowMs();
+                s->ackSeen = TRUE;
+            }
+            if (TSN_GT(tsn, s->ackSentHigh)) {
+                /* Nothing was outstanding, so the wait for an ack starts
+                 * now, not when the last one came: an idle minute is not a
+                 * minute without progress. */
+                if (!TSN_GT(s->ackSentHigh, s->ackCum)) {
+                    s->ackProgressMs = nowMs();
+                }
+                s->ackSentHigh = tsn;
+            } else {
+                retrans = TRUE;
+            }
+        }
+        o += (len + 3) & ~3u;
+    }
+    if (any) {
+        UINT32 i = s->outRingNext % SCTP_OUT_RING_SIZE;
+        s->outRing[i].tsnFirst = first;
+        s->outRing[i].tsnLast = last;
+        s->outRing[i].len = (UINT16) (n > 0xffff ? 0xffff : n);
+        s->outRing[i].retrans = retrans ? 1 : 0;
+        s->outRingNext = i + 1;
+    }
+}
+
+static VOID sctpTrackInbound(PSctpSession s, const BYTE* b, UINT32 n)
+{
+    UINT32 o = 12;
+
+    while (o + 8 <= n) {
+        UINT8 type = b[o];
+        UINT32 len = ((UINT32) b[o + 2] << 8) | b[o + 3];
+        if (len < 4) {
+            break;
+        }
+        if ((type == SCTP_CHUNK_SACK || type == SCTP_CHUNK_NR_SACK) && len >= 8 && s->ackSeen) {
+            UINT32 cum = ((UINT32) b[o + 4] << 24) | ((UINT32) b[o + 5] << 16) | ((UINT32) b[o + 6] << 8) | b[o + 7];
+            if (TSN_GT(cum, s->ackCum) && !TSN_GT(cum, s->ackSentHigh)) {
+                s->ackCum = cum;
+                s->ackProgressMs = nowMs();
+            }
+        }
+        o += (len + 3) & ~3u;
+    }
+}
+
+/* How long data has waited with the cumulative ack not moving; 0 when
+ * nothing is outstanding. */
+static UINT32 sctpAckWaitMs(PSctpSession s)
+{
+    if (!s->ackSeen || !TSN_GT(s->ackSentHigh, s->ackCum)) {
+        return 0;
+    }
+    return nowMs() - s->ackProgressMs;
+}
+
+/* The packet holding the first unacknowledged TSN, from the recent ones. */
+static VOID sctpFirstUnacked(PSctpSession s, PUINT32 pLen, PBOOL pRetrans)
+{
+    UINT32 want = s->ackCum + 1;
+    *pLen = 0;
+    *pRetrans = FALSE;
+    for (UINT32 i = 0; i < SCTP_OUT_RING_SIZE; i++) {
+        if (s->outRing[i].len != 0 && !TSN_GT(s->outRing[i].tsnFirst, want) &&
+            !TSN_GT(want, s->outRing[i].tsnLast)) {
+            *pLen = s->outRing[i].len;
+            *pRetrans = *pRetrans || s->outRing[i].retrans;
+        }
+    }
+}
+
+/* Retransmissions since boot, from usrsctp's counters. They are the stack's,
+ * not this association's, which with one viewer is the same thing. */
+static VOID sctpRetransCounts(PUINT32 pT3, PUINT32 pChunks, PUINT32 pFast)
+{
+    struct sctpstat st;
+    MEMSET(&st, 0, SIZEOF(st));
+    usrsctp_get_stat(&st);
+    *pT3 = st.sctps_timodata;
+    *pChunks = st.sctps_sendretransdata;
+    *pFast = st.sctps_sendfastretrans;
+}
+
+/* Said once per stall, while the session is still there to describe: how
+ * long, how much, the first missing packet's size, and whether anything is
+ * still arriving. Called from the paths that read the link. */
+static VOID sctpReportNoProgress(PSctpSession s)
+{
+    UINT32 wait = sctpAckWaitMs(s);
+    if (wait < SCTP_NO_PROGRESS_REPORT_MS) {
+        if (wait == 0) {
+            s->stallReportedMs = 0;
+        }
+        return;
+    }
+    if (s->stallReportedMs == s->ackProgressMs) {
+        return;
+    }
+    s->stallReportedMs = s->ackProgressMs;
+
+    UINT32 len, t3, chunks, fast;
+    BOOL retrans;
+    sctpFirstUnacked(s, &len, &retrans);
+    sctpRetransCounts(&t3, &chunks, &fast);
+    ESP_LOGW("sctp", "no ack progress for %u ms: %u TSNs outstanding, first unacked in a %u-byte packet%s"
+             " | last inbound %lld ms ago | since boot: %u T3 timeouts, %u chunks retransmitted, %u fast",
+             (unsigned) wait, (unsigned) (s->ackSentHigh - s->ackCum), (unsigned) len,
+             retrans ? " (retransmitted)" : (len == 0 ? " (not in the last 32)" : ""),
+             (long long) ((esp_timer_get_time() - s->lastInboundUs) / 1000),
+             (unsigned) t3, (unsigned) chunks, (unsigned) fast);
+}
 
 STATUS initSctpAddrConn(PSctpSession pSctpSession, struct sockaddr_conn* sconn)
 {
@@ -189,6 +345,7 @@ STATUS createSctpSession(PSctpSessionCallbacks pSctpSessionCallbacks, PSctpSessi
     pSctpSession->sctpSessionCallbacks = *pSctpSessionCallbacks;
     /* What createSctpSocket configured, for the send-buffer warning. */
     pSctpSession->sndBufBytes = SCTP_SESSION_SNDBUF_BYTES;
+    pSctpSession->createdUs = esp_timer_get_time();
 
     CHK_STATUS(initSctpAddrConn(pSctpSession, &localConn));
     CHK_STATUS(initSctpAddrConn(pSctpSession, &remoteConn));
@@ -338,7 +495,7 @@ struct sctp_sockstat {
 #endif
 
 STATUS sctpSessionGetLink(PSctpSession pSctpSession, PUINT32 pBuffered, PUINT32 pSndBuf,
-                          PUINT32 pRwnd, PUINT32 pQuietMs)
+                          PUINT32 pRwnd, PUINT32 pQuietMs, PUINT32 pAckWaitMs)
 {
     STATUS retStatus = STATUS_SUCCESS;
     struct sctp_sockstat ss;
@@ -361,6 +518,10 @@ STATUS sctpSessionGetLink(PSctpSession pSctpSession, PUINT32 pBuffered, PUINT32 
     *pSndBuf = pSctpSession->sndBufBytes;
     *pRwnd = status.sstat_rwnd;
     *pQuietMs = (UINT32) ((esp_timer_get_time() - pSctpSession->lastInboundUs) / 1000);
+    if (pAckWaitMs != NULL) {
+        *pAckWaitMs = sctpAckWaitMs(pSctpSession);
+    }
+    sctpReportNoProgress(pSctpSession);
 
 CleanUp:
     return retStatus;
@@ -428,11 +589,15 @@ static VOID sctpSessionReportHealth(PSctpSession pSctpSession)
         : pSctpSession->srttMinCurMs;
     queueMs = (srtt > baseMs) ? (srtt - baseMs) : 0;
 
+    UINT32 t3, chunks, fast;
+    sctpRetransCounts(&t3, &chunks, &fast);
     ESP_LOGI("sctp", "health: srtt %u ms (base %u, queue %u), cwnd %u, buf %u,"
-             " inflight %u, rwnd %u",
+             " inflight %u, rwnd %u, ack wait %u ms | retrans: %u T3, %u chunks, %u fast",
              (unsigned) srtt, (unsigned) baseMs, (unsigned) queueMs,
              (unsigned) cwnd, (unsigned) pSctpSession->sndBufBytes,
-             (unsigned) (unacked * (mtu != 0 ? mtu : SCTP_MTU)), (unsigned) rwnd);
+             (unsigned) (unacked * (mtu != 0 ? mtu : SCTP_MTU)), (unsigned) rwnd,
+             (unsigned) sctpAckWaitMs(pSctpSession), (unsigned) t3, (unsigned) chunks,
+             (unsigned) fast);
 }
 
 #ifdef SCTP_TCB_LOCK_TIMING
@@ -706,12 +871,13 @@ STATUS sctpSessionWriteMessage(PSctpSession pSctpSession, UINT32 streamId, BOOL 
                 INT64 quietMs = (esp_timer_get_time() - pSctpSession->lastInboundUs) / 1000;
                 ESP_LOGW("sctp", "send buffer still full after %u ms, dropping %u bytes"
                          " (buf %u, peer rwnd %u, unacked %u chunks, srtt %u ms, cwnd %u,"
-                         " mtu %u, last inbound %lld ms ago)",
+                         " mtu %u, last inbound %lld ms ago, ack wait %u ms)",
                          (unsigned) waitedMs, (unsigned) pMessageLen,
                          (unsigned) pSctpSession->sndBufBytes,
                          (unsigned) rwnd, (unsigned) unacked,
                          (unsigned) srtt, (unsigned) cwnd, (unsigned) mtu,
-                         (long long) quietMs);
+                         (long long) quietMs, (unsigned) sctpAckWaitMs(pSctpSession));
+                sctpReportNoProgress(pSctpSession);
                 break;
             }
             THREAD_SLEEP(SCTP_SEND_BUFFER_RETRY_MS * HUNDREDS_OF_NANOS_IN_A_MILLISECOND);
@@ -828,6 +994,24 @@ INT32 onSctpOutboundPacket(PVOID addr, PVOID data, ULONG length, UINT8 tos, UINT
         return -1;
     }
 
+    sctpTrackOutbound(pSctpSession, (const BYTE*) data, (UINT32) length);
+
+#if CONFIG_BITBANG_TEST_WEDGE_AFTER_S > 0
+    /* Test only (BitBang > Diagnostics): once the session is old enough,
+     * large packets vanish and small ones still go, which is what the
+     * 2026-11-15 stall looked like from here. usrsctp is told they went. */
+    if (length > SCTP_TEST_WEDGE_BYTES &&
+        esp_timer_get_time() - pSctpSession->createdUs > (INT64) CONFIG_BITBANG_TEST_WEDGE_AFTER_S * 1000000) {
+        static INT64 saidFor;
+        if (saidFor != pSctpSession->createdUs) {
+            saidFor = pSctpSession->createdUs;
+            ESP_LOGW("sctp", "TEST: dropping outbound packets over %u bytes from now on",
+                     (unsigned) SCTP_TEST_WEDGE_BYTES);
+        }
+        return 0;
+    }
+#endif
+
     pSctpSession->sctpSessionCallbacks.outboundPacketFunc(pSctpSession->sctpSessionCallbacks.customData, data, length);
 
     return 0;
@@ -843,6 +1027,7 @@ STATUS putSctpPacket(PSctpSession pSctpSession, PBYTE buf, UINT32 bufLen)
        into the gap this is meant to measure. */
     if (pSctpSession != NULL) {
         pSctpSession->lastInboundUs = esp_timer_get_time();
+        sctpTrackInbound(pSctpSession, buf, bufLen);
     }
 
     usrsctp_conninput(pSctpSession, buf, bufLen, 0);
