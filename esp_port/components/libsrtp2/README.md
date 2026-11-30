@@ -8,11 +8,10 @@ This component is an ESP-IDF port of the Cisco libSRTP library (version 2.x), wh
 libsrtp2/
 ├── include/            # Public header files
 │   └── srtp2/         # SRTP header files for external use
-├── libsrtp/           # Original libSRTP source code
+├── libsrtp/           # libSRTP: our fork, richlegrand/libsrtp branch bitbang
 │   ├── crypto/        # Cryptographic implementations
 │   ├── include/       # Internal headers
 │   └── srtp/         # SRTP implementation
-├── patches/           # ESP-IDF specific patches
 ├── port/             # ESP-IDF port-specific files
 │   └── config.h      # Port-specific configuration
 └── CMakeLists.txt    # Component build configuration

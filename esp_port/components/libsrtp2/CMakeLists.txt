@@ -1,19 +1,10 @@
 set(SRTP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/libsrtp")
 
-# Apply patch to fix srtp_remove_stream signature
-execute_process(
-    COMMAND patch -p1 -N --dry-run -i ${CMAKE_CURRENT_SOURCE_DIR}/patches/srtp.patch
-    WORKING_DIRECTORY ${SRTP_ROOT}
-    RESULT_VARIABLE PATCH_RESULT
-    ERROR_QUIET
-)
-
-if(PATCH_RESULT EQUAL 0)
-    execute_process(
-        COMMAND patch -p1 -N -i ${CMAKE_CURRENT_SOURCE_DIR}/patches/srtp.patch
-        WORKING_DIRECTORY ${SRTP_ROOT}
-    )
-endif()
+# libsrtp is our fork (richlegrand/libsrtp, branch bitbang), which carries
+# what patches/srtp.patch used to apply here at configure time: the
+# srtp_remove_stream signature fix (9fd71ba) and the AES-ICM-192 skip, as the
+# SRTP_NO_AES_ICM_192 option defined below. So nothing is patched, and the
+# submodule's tree is left as checked out.
 
 idf_component_register(
     SRCS "${SRTP_ROOT}/srtp/srtp.c"
