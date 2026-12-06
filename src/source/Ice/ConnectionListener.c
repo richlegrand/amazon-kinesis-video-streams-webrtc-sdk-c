@@ -14,7 +14,7 @@
 STATUS createConnectionListener(PConnectionListener* ppConnectionListener)
 {
     STATUS retStatus = STATUS_SUCCESS;
-    UINT32 allocationSize = SIZEOF(ConnectionListener) + MAX_UDP_PACKET_SIZE;
+    UINT32 allocationSize = SIZEOF(ConnectionListener) + CONNECTION_LISTENER_BUFFER_SIZE;
     PConnectionListener pConnectionListener = NULL;
 
     CHK(ppConnectionListener != NULL, STATUS_NULL_ARG);
@@ -31,7 +31,7 @@ STATUS createConnectionListener(PConnectionListener* ppConnectionListener)
 
     // pConnectionListener->pBuffer starts at the end of ConnectionListener struct
     pConnectionListener->pBuffer = (PBYTE) (pConnectionListener + 1);
-    pConnectionListener->bufferLen = MAX_UDP_PACKET_SIZE;
+    pConnectionListener->bufferLen = CONNECTION_LISTENER_BUFFER_SIZE;
 
     // Use socketpair only if available
 #if defined(HAVE_SOCKETPAIR)

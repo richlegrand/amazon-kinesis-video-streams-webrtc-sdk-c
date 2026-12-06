@@ -16,6 +16,15 @@ extern "C" {
 #define CONNECTION_LISTENER_KICK_SOCKET_LISTEN               0
 #define CONNECTION_LISTENER_KICK_SOCKET_WRITE                1
 
+/* The receive buffer, one per peer connection. A UDP datagram here is at
+ * most a WebRTC packet plus TURN framing, around 1.2 KB; on a TCP or TLS
+ * relay socket the buffer also takes decrypted TLS records, up to 16 KB of
+ * data each. 16.5 KB covers both. MAX_UDP_PACKET_SIZE (64 KB) cost about
+ * 48 KB more per connection, in PSRAM, for packets that never come. */
+#ifndef CONNECTION_LISTENER_BUFFER_SIZE
+#define CONNECTION_LISTENER_BUFFER_SIZE (16 * 1024 + 512)
+#endif
+
 typedef struct {
     volatile ATOMIC_BOOL terminate;
     PSocketConnection sockets[CONNECTION_LISTENER_DEFAULT_MAX_LISTENING_CONNECTION];

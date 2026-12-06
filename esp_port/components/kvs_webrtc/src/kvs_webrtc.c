@@ -1874,12 +1874,20 @@ static STATUS kvs_setupMediaTracks(kvs_pc_session_t* session)
     ESP_LOGI(TAG, "Setting up media tracks for peer: %s", session->peer_id);
 
     BOOL hasVideo = (session->client->config.video_capture != NULL);
+    /* Audio only when something sends or plays it. Its transceiver brings a
+     * jitter buffer, an RTP rolling buffer and a retransmitter -- about
+     * 180 KB of PSRAM per connection -- which a data-only session never
+     * touches. Everything that reads audio_transceiver checks it for NULL. */
+    BOOL hasAudio = (session->client->config.audio_capture != NULL) ||
+                    (session->client->config.receive_media && session->client->config.audio_player != NULL);
 
     // Add supported codecs from configuration
     if (hasVideo) {
         CHK_STATUS(addSupportedCodec(session->peer_connection, session->client->config.video_codec));
     }
-    CHK_STATUS(addSupportedCodec(session->peer_connection, session->client->config.audio_codec));
+    if (hasAudio) {
+        CHK_STATUS(addSupportedCodec(session->peer_connection, session->client->config.audio_codec));
+    }
 
     // Add video transceiver only when video capture is available
     if (hasVideo) {
@@ -1898,18 +1906,22 @@ static STATUS kvs_setupMediaTracks(kvs_pc_session_t* session)
         ESP_LOGI(TAG, "Skipping video transceiver (no video capture configured)");
     }
 
-    // Add audio transceiver
-    audioTrack.kind = MEDIA_STREAM_TRACK_KIND_AUDIO;
-    audioTrack.codec = session->client->config.audio_codec;
-    audioRtpTransceiverInit.direction = session->client->config.receive_media
-        ? RTC_RTP_TRANSCEIVER_DIRECTION_SENDRECV
-        : RTC_RTP_TRANSCEIVER_DIRECTION_SENDONLY;
-    STRCPY(audioTrack.streamId, "myKvsVideoStream");
-    STRCPY(audioTrack.trackId, "myAudioTrack");
-    CHK_STATUS(addTransceiver(session->peer_connection, &audioTrack, &audioRtpTransceiverInit, &session->audio_transceiver));
+    // Add audio transceiver only when audio is sent or played
+    if (hasAudio) {
+        audioTrack.kind = MEDIA_STREAM_TRACK_KIND_AUDIO;
+        audioTrack.codec = session->client->config.audio_codec;
+        audioRtpTransceiverInit.direction = session->client->config.receive_media
+            ? RTC_RTP_TRANSCEIVER_DIRECTION_SENDRECV
+            : RTC_RTP_TRANSCEIVER_DIRECTION_SENDONLY;
+        STRCPY(audioTrack.streamId, "myKvsVideoStream");
+        STRCPY(audioTrack.trackId, "myAudioTrack");
+        CHK_STATUS(addTransceiver(session->peer_connection, &audioTrack, &audioRtpTransceiverInit, &session->audio_transceiver));
 
-    // Set up bandwidth estimation for audio transceiver
-    CHK_STATUS(transceiverOnBandwidthEstimation(session->audio_transceiver, POINTER_TO_HANDLE(session), kvs_audioBandwidthEstimationHandler));
+        // Set up bandwidth estimation for audio transceiver
+        CHK_STATUS(transceiverOnBandwidthEstimation(session->audio_transceiver, POINTER_TO_HANDLE(session), kvs_audioBandwidthEstimationHandler));
+    } else {
+        ESP_LOGI(TAG, "Skipping audio transceiver (no audio capture or player configured)");
+    }
 
     // Set up TWCC bandwidth estimation if enabled and client supports it
 #if KVS_ENABLE_SENDER_BANDWIDTH_ESTIMATION
