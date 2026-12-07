@@ -777,7 +777,7 @@ STATUS startDtlsOutTask(PKvsPeerConnection pKvsPeerConnection)
     CHK_STATUS(THREAD_CREATE_EX_PRI_PSRAM(&pKvsPeerConnection->dtlsOutTid, "dtlsOut", KVS_DTLS_OUT_STACK, TRUE,
                                           dtlsOutRoutine, KVS_DTLS_OUT_PRIO, pKvsPeerConnection));
 
-    ESP_LOGI("dtlsout", "encrypting off the association lock, %u byte cap", (UINT32) KVS_DTLS_OUT_MAX_BYTES);
+    ESP_LOGD("dtlsout", "encrypting off the association lock, %u byte cap", (UINT32) KVS_DTLS_OUT_MAX_BYTES);
 
 CleanUp:
     if (STATUS_FAILED(retStatus)) {

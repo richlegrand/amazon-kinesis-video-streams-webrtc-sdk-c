@@ -287,12 +287,12 @@ static WEBRTC_STATUS peerConnectionStateChangedWrapper(uint64_t customData, webr
         // Looks like a specific session
         pAppWebRTCSession = test_session;
         pSampleConfiguration = pAppWebRTCSession->pSampleConfiguration;
-        ESP_LOGI(TAG, "peerConnectionStateChangedWrapper: peer=%s, state=%d",
+        ESP_LOGD(TAG, "peerConnectionStateChangedWrapper: peer=%s, state=%d",
                  pAppWebRTCSession->peerId, state);
     } else {
         // Looks like global config (bridge mode)
         pSampleConfiguration = (PSampleConfiguration) HANDLE_TO_POINTER(customData);
-        ESP_LOGI(TAG, "peerConnectionStateChangedWrapper: bridge_mode, state=%d", state);
+        ESP_LOGD(TAG, "peerConnectionStateChangedWrapper: bridge_mode, state=%d", state);
     }
 
     if (pSampleConfiguration == NULL) {
@@ -347,7 +347,7 @@ static WEBRTC_STATUS peerConnectionStateChangedWrapper(uint64_t customData, webr
 
         case WEBRTC_PEER_STATE_MEDIA_STARTING:
             if (pAppWebRTCSession != NULL) {
-                ESP_LOGI(TAG, "Media starting for peer %s (handled by kvs_webrtc interface)",
+                ESP_LOGD(TAG, "Media starting for peer %s (handled by kvs_webrtc interface)",
                          pAppWebRTCSession->peerId);
                 raiseEvent(APP_WEBRTC_EVENT_STREAMING_STARTED, 0, pAppWebRTCSession->peerId, "Media streaming started");
             } else {
@@ -1282,7 +1282,7 @@ STATUS signalingMessageReceived(UINT64 customData, webrtc_message_t* pWebRtcMess
                 ESP_LOGE(TAG, "Peer connection client not initialized - should have been initialized in app_webrtc_runTask");
                 CHK(FALSE, STATUS_INVALID_OPERATION);
             } else {
-                ESP_LOGI(TAG, "Using pre-initialized peer connection client");
+                ESP_LOGD(TAG, "Using pre-initialized peer connection client");
             }
 
             // Check if we have a pluggable interface or need to use legacy functions directly
@@ -2233,7 +2233,7 @@ int app_webrtc_trigger_offer(char *pPeerId)
 
     pSampleConfiguration = gSampleConfiguration;
 
-    ESP_LOGI(TAG, "Creating and sending WebRTC offer to peer: %s", pPeerId);
+    ESP_LOGD(TAG, "Creating and sending WebRTC offer to peer: %s", pPeerId);
 
     // Create a streaming session as the initiator
     MUTEX_LOCK(pSampleConfiguration->sampleConfigurationObjLock);
@@ -2270,7 +2270,7 @@ int app_webrtc_trigger_offer(char *pPeerId)
             ESP_LOGE(TAG, "Peer connection client not initialized - should have been initialized in app_webrtc_runTask");
             CHK(FALSE, STATUS_INVALID_OPERATION);
         } else if (!use_direct_legacy) {
-            ESP_LOGI(TAG, "Using pre-initialized peer connection client for trigger offer");
+            ESP_LOGD(TAG, "Using pre-initialized peer connection client for trigger offer");
         }
 
         /* Progressive ICE Optimization:
@@ -2321,7 +2321,7 @@ int app_webrtc_trigger_offer(char *pPeerId)
                     ESP_LOGE("app_webrtc", "create_data_channel '%s' failed: 0x%08x",
                              decl->label, dc_status);
                 } else {
-                    ESP_LOGI("app_webrtc", "data channel '%s' created for %s",
+                    ESP_LOGD("app_webrtc", "data channel '%s' created for %s",
                              decl->label, pPeerId);
                 }
             }
@@ -2403,7 +2403,7 @@ int app_webrtc_trigger_offer(char *pPeerId)
         }
     }
 
-    ESP_LOGI(TAG, "Offer sent successfully to peer: %s", pPeerId);
+    ESP_LOGD(TAG, "Offer sent successfully to peer: %s", pPeerId);
 
 CleanUp:
 
@@ -2768,7 +2768,7 @@ static WEBRTC_STATUS app_webrtc_trigger_progressive_ice(const char* context, boo
         return trigger_status;
     } else {
         // Fallback path for interfaces without progressive ICE support (e.g., split architecture)
-        ESP_LOGI(TAG, "Progressive ICE not supported for %s - using default STUN + async update strategy", context);
+        ESP_LOGD(TAG, "Progressive ICE not supported for %s - using default STUN + async update strategy", context);
 
         // Provide default STUN server immediately so ICE gathering can start
         if (g_kvs_webrtc_client != NULL &&
@@ -2782,12 +2782,12 @@ static WEBRTC_STATUS app_webrtc_trigger_progressive_ice(const char* context, boo
             default_ice_servers[0].username[0] = '\0';
             default_ice_servers[0].credential[0] = '\0';
 
-            ESP_LOGI(TAG, "Setting default STUN server immediately: %s", default_ice_servers[0].urls);
+            ESP_LOGD(TAG, "Setting default STUN server immediately: %s", default_ice_servers[0].urls);
             WEBRTC_STATUS stun_status = gWebRtcAppConfig.peer_connection_if->set_ice_servers(
                 g_kvs_webrtc_client, default_ice_servers, 1);
 
             if (stun_status == WEBRTC_STATUS_SUCCESS) {
-                ESP_LOGI(TAG, "Default STUN server set - ICE gathering can start immediately");
+                ESP_LOGD(TAG, "Default STUN server set - ICE gathering can start immediately");
             } else {
                 ESP_LOGW(TAG, "Failed to set default STUN server: 0x%08" PRIx32, (UINT32) stun_status);
             }
@@ -2803,7 +2803,7 @@ static WEBRTC_STATUS app_webrtc_trigger_progressive_ice(const char* context, boo
                 ESP_LOGW(TAG, "Failed to trigger async ICE refresh: 0x%08" PRIx32, (UINT32) refresh_status);
             }
         } else {
-            ESP_LOGI(TAG, "No async ICE refresh mechanism available! Will use default STUN only");
+            ESP_LOGD(TAG, "No async ICE refresh mechanism available; using the default STUN server only");
         }
 
         return WEBRTC_STATUS_SUCCESS;
@@ -2821,7 +2821,7 @@ WEBRTC_STATUS app_webrtc_set_data_channel_callbacks(const char *peer_id,
     UINT32 i;
     bool peer_found = FALSE;
 
-    ESP_LOGI(TAG, "Setting data channel callbacks for peer: %s, custom_data: 0x%" PRIx64,
+    ESP_LOGD(TAG, "Setting data channel callbacks for peer: %s, custom_data: 0x%" PRIx64,
              peer_id ? peer_id : "NULL", (uint64_t)custom_data);
 
     CHK(peer_id != NULL, STATUS_NULL_ARG);

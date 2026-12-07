@@ -1903,7 +1903,7 @@ static STATUS kvs_setupMediaTracks(kvs_pc_session_t* session)
         // Set up bandwidth estimation for video transceiver
         CHK_STATUS(transceiverOnBandwidthEstimation(session->video_transceiver, POINTER_TO_HANDLE(session), kvs_videoBandwidthEstimationHandler));
     } else {
-        ESP_LOGI(TAG, "Skipping video transceiver (no video capture configured)");
+        ESP_LOGD(TAG, "Skipping video transceiver (no video capture configured)");
     }
 
     // Add audio transceiver only when audio is sent or played
@@ -1920,7 +1920,7 @@ static STATUS kvs_setupMediaTracks(kvs_pc_session_t* session)
         // Set up bandwidth estimation for audio transceiver
         CHK_STATUS(transceiverOnBandwidthEstimation(session->audio_transceiver, POINTER_TO_HANDLE(session), kvs_audioBandwidthEstimationHandler));
     } else {
-        ESP_LOGI(TAG, "Skipping audio transceiver (no audio capture or player configured)");
+        ESP_LOGD(TAG, "Skipping audio transceiver (no audio capture or player configured)");
     }
 
     // Set up TWCC bandwidth estimation if enabled and client supports it

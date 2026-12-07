@@ -591,7 +591,7 @@ static VOID sctpSessionReportHealth(PSctpSession pSctpSession)
 
     UINT32 t3, chunks, fast;
     sctpRetransCounts(&t3, &chunks, &fast);
-    ESP_LOGI("sctp", "health: srtt %u ms (base %u, queue %u), cwnd %u, buf %u,"
+    ESP_LOGD("sctp", "health: srtt %u ms (base %u, queue %u), cwnd %u, buf %u,"
              " inflight %u, rwnd %u, ack wait %u ms | retrans: %u T3, %u chunks, %u fast",
              (unsigned) srtt, (unsigned) baseMs, (unsigned) queueMs,
              (unsigned) cwnd, (unsigned) pSctpSession->sndBufBytes,

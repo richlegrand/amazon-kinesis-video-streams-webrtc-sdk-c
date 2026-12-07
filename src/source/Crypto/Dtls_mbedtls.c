@@ -323,7 +323,7 @@ STATUS dtlsTransmissionTimerCallback(UINT32 timerID, UINT64 currentTime, UINT64 
              *
              * ESP_LOGW, not DLOGI: the KVS logger's level comes from
              * app_webrtc's config and swallows DLOGI entirely. */
-            ESP_LOGW("dtls", "negotiated %s", mbedtls_ssl_get_ciphersuite(&pDtlsSession->sslCtx));
+            ESP_LOGD("dtls", "negotiated %s", mbedtls_ssl_get_ciphersuite(&pDtlsSession->sslCtx));
             CHK_STATUS(dtlsSessionChangeState(pDtlsSession, RTC_DTLS_TRANSPORT_STATE_CONNECTED));
             CHK(FALSE, STATUS_TIMER_QUEUE_STOP_SCHEDULING);
             break;

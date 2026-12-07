@@ -490,7 +490,7 @@ PVOID connectionListenerReceiveDataRoutine(PVOID arg)
                                     if (windowStart == 0) {
                                         windowStart = t_recv0;
                                     } else if (now - windowStart > 5000000) {
-                                        ESP_LOGW("ice", "inbound %u packets: %.2f ms each = %.2f recvfrom + %.2f decrypt + %.2f sctp",
+                                        ESP_LOGD("ice", "inbound %u packets: %.2f ms each = %.2f recvfrom + %.2f decrypt + %.2f sctp",
                                                  (unsigned) packets,
                                                  (sumRecv + sumDecrypt + sumSctp) / 1000.0 / packets,
                                                  sumRecv / 1000.0 / packets, sumDecrypt / 1000.0 / packets,
