@@ -1,3 +1,21 @@
+> **This is [bitBang](https://github.com/richlegrand/bitbang)'s fork**, the
+> WebRTC stack under [bitbang-esp32](https://github.com/richlegrand/bitbang-esp32),
+> which lets an ESP32 serve WebRTC data channels straight to a browser. If
+> you're using bitBang, start there; you won't need this repository directly.
+>
+> The `bitbang` branch is Espressif's
+> [`beta-reference-esp-port`](https://github.com/awslabs/amazon-kinesis-video-streams-webrtc-sdk-c/tree/beta-reference-esp-port)
+> plus [our changes](https://github.com/awslabs/amazon-kinesis-video-streams-webrtc-sdk-c/compare/beta-reference-esp-port...richlegrand:amazon-kinesis-video-streams-webrtc-sdk-c:bitbang)
+> (DTLS, SCTP, teardown, memory and flash size), merged forward from upstream
+> rather than rebased. How the fork is kept, and how a change goes back
+> upstream, is in bitbang-esp32's
+> [CONTRIBUTING](https://github.com/richlegrand/bitbang-esp32/blob/main/CONTRIBUTING.md#working-on-the-fork);
+> how bitBang came to use it is in
+> [The road to the stack](https://github.com/richlegrand/bitbang/blob/main/road-to-the-stack.md).
+> Licenses are unchanged: Apache-2.0, and each bundled component's own.
+>
+> Everything below is Amazon's README, as it is upstream.
+
 <h1 align="center">
   Amazon Kinesis Video Streams C WebRTC SDK
   <br>
