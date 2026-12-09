@@ -11,7 +11,7 @@
 > upstream, is in bitbang-esp32's
 > [CONTRIBUTING](https://github.com/richlegrand/bitbang-esp32/blob/main/CONTRIBUTING.md#working-on-the-fork);
 > how bitBang came to use it is in
-> [The road to the stack](https://github.com/richlegrand/bitbang/blob/main/road-to-the-stack.md).
+> [The road to the stack](https://github.com/richlegrand/bitbang-esp32/blob/main/road-to-the-stack.md).
 > Licenses are unchanged: Apache-2.0, and each bundled component's own.
 >
 > Everything below is Amazon's README, as it is upstream.
