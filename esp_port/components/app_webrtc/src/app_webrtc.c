@@ -2221,6 +2221,51 @@ bool app_webrtc_at_capacity(uint32_t *pActive, uint32_t *pMax)
     return active >= max;
 }
 
+/* LOCAL PATCH (BitBang): make room for a new viewer when every slot is taken.
+ *
+ * A full device used to refuse outright, and what fills it is often not
+ * viewers: a phone that wakes reconnects before its old session has been
+ * noticed gone, and if it sleeps again mid-connect that attempt never
+ * finishes, holding its slot until APP_WEBRTC_OFFER_ANSWER_TIMEOUT. Observed
+ * (2026-12-13): two viewers, the cap of three, and a third device refused
+ * twice while the third slot held such an attempt.
+ *
+ * So the oldest session that has never connected, and was offered at least
+ * APP_WEBRTC_STUCK_OFFER_AGE ago, gives way: a new request is likelier to be
+ * a person than an attempt that has stalled. A session that did connect is
+ * never taken -- a quiet one is bitbang_stream's to judge, and it closes a
+ * silent viewer within seconds anyway. Called with sampleConfigurationObjLock
+ * held. True if one was marked. */
+static BOOL make_room_locked(PSampleConfiguration pSampleConfiguration)
+{
+    PAppWebRTCSession oldest = NULL;
+    UINT64 now = GETTIME();
+
+    for (UINT32 i = 0; i < pSampleConfiguration->streamingSessionCount; ++i) {
+        PAppWebRTCSession s = pSampleConfiguration->webrtcSessionList[i];
+        if (s == NULL || ATOMIC_LOAD_BOOL(&s->terminateFlag)) {
+            continue;
+        }
+        if (ATOMIC_LOAD_BOOL(&s->everConnected) || s->offerReceiveTime == 0 ||
+            now - s->offerReceiveTime < APP_WEBRTC_STUCK_OFFER_AGE) {
+            continue;
+        }
+        if (oldest == NULL || s->offerReceiveTime < oldest->offerReceiveTime) {
+            oldest = s;
+        }
+    }
+    if (oldest == NULL) {
+        return FALSE;
+    }
+    ESP_LOGW(TAG, "full: %s never connected in %u ms; closing it to make room",
+             oldest->peerId, (unsigned) ((now - oldest->offerReceiveTime) / HUNDREDS_OF_NANOS_IN_A_MILLISECOND));
+    ATOMIC_STORE_BOOL(&oldest->terminateFlag, TRUE);
+    /* The cleanup loop waits up to SAMPLE_SESSION_CLEANUP_WAIT_PERIOD
+     * between passes; wake it now. */
+    CVAR_BROADCAST(pSampleConfiguration->cvar);
+    return TRUE;
+}
+
 int app_webrtc_trigger_offer(char *pPeerId)
 {
     STATUS retStatus = STATUS_SUCCESS;
@@ -2253,8 +2298,29 @@ int app_webrtc_trigger_offer(char *pPeerId)
     } else {
         // Create new streaming session - check limits (bridge mode handled in wrapper)
         if (pSampleConfiguration->streamingSessionCount >= ARRAY_SIZE(pSampleConfiguration->webrtcSessionList)) {
-            ESP_LOGE(TAG, "Max streaming sessions reached");
-            CHK(FALSE, STATUS_INVALID_OPERATION);
+            if (!make_room_locked(pSampleConfiguration)) {
+                ESP_LOGE(TAG, "Max streaming sessions reached");
+                CHK(FALSE, STATUS_INVALID_OPERATION);
+            }
+            /* The cleanup loop frees the slot, and needs this lock to. A
+             * teardown takes a few hundred ms (kvs_teardown's stages). */
+            MUTEX_UNLOCK(pSampleConfiguration->sampleConfigurationObjLock);
+            locked = FALSE;
+            for (int waited = 0; waited < APP_WEBRTC_MAKE_ROOM_WAIT_MS &&
+                 pSampleConfiguration->streamingSessionCount >= ARRAY_SIZE(pSampleConfiguration->webrtcSessionList);
+                 waited += 50) {
+                THREAD_SLEEP(50 * HUNDREDS_OF_NANOS_IN_A_MILLISECOND);
+            }
+            MUTEX_LOCK(pSampleConfiguration->sampleConfigurationObjLock);
+            locked = TRUE;
+            if (pSampleConfiguration->streamingSessionCount >= ARRAY_SIZE(pSampleConfiguration->webrtcSessionList)) {
+                ESP_LOGE(TAG, "Max streaming sessions reached; the stalled session didn't clear in time");
+                CHK(FALSE, STATUS_INVALID_OPERATION);
+            }
+            /* Unlocked, so look again: the peer may have a session by now. */
+            CHK_STATUS(hashTableContains(pSampleConfiguration->pRtcPeerConnectionForRemoteClient, clientIdHash,
+                                         &peerConnectionFound));
+            CHK(!peerConnectionFound, STATUS_INVALID_OPERATION);
         }
 
         // =================================================================

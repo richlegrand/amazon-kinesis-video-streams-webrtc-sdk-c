@@ -37,8 +37,18 @@ extern "C" {
  * reached" while the abandoned one was still there 35 seconds later.
  *
  * Well clear of a slow answer over a relay, which arrives in a second or two,
- * and short enough that a person retrying does not have to wait on it. */
-#define APP_WEBRTC_OFFER_ANSWER_TIMEOUT (15 * HUNDREDS_OF_NANOS_IN_A_SECOND)
+ * and short enough that a person retrying does not have to wait on it. 8 s,
+ * down from 15 (2026-12-13): a phone that sleeps mid-connect left such a
+ * session holding a slot for about 19 s with the cleanup loop's timing. */
+#define APP_WEBRTC_OFFER_ANSWER_TIMEOUT (8 * HUNDREDS_OF_NANOS_IN_A_SECOND)
+
+/* When every slot is taken, a session that has gone this long since its offer
+ * without connecting gives way to a new request (make_room_locked). A real
+ * connection is up within about two seconds, even over a relay. */
+#define APP_WEBRTC_STUCK_OFFER_AGE (4 * HUNDREDS_OF_NANOS_IN_A_SECOND)
+
+/* How long a request waits for the slot it made room for. */
+#define APP_WEBRTC_MAKE_ROOM_WAIT_MS 1500
 #define SAMPLE_PENDING_MESSAGE_CLEANUP_DURATION (20 * HUNDREDS_OF_NANOS_IN_A_SECOND)
 
 // Hash table configuration

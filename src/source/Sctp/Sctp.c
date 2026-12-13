@@ -390,7 +390,6 @@ STATUS freeSctpSession(PSctpSession* ppSctpSession)
 
     CHK(pSctpSession != NULL, retStatus);
 
-    usrsctp_deregister_address(pSctpSession);
     /* handle issue mentioned here: https://github.com/sctplab/usrsctp/issues/147
      * the change in shutdownStatus will trigger onSctpOutboundPacket to return -1 */
     ATOMIC_STORE(&pSctpSession->shutdownStatus, SCTP_SESSION_SHUTDOWN_INITIATED);
@@ -405,6 +404,16 @@ STATUS freeSctpSession(PSctpSession* ppSctpSession)
     while (ATOMIC_LOAD(&pSctpSession->shutdownStatus) != SCTP_SESSION_SHUTDOWN_COMPLETED && GETTIME() < shutdownTimeout) {
         THREAD_SLEEP(DEFAULT_USRSCTP_TEARDOWN_POLLING_INTERVAL);
     }
+
+    /* The address last, after the socket is closed and its shutdown seen
+     * through, the order libwebrtc uses (SctpTransport::CloseSctpSocket).
+     * Deregistering starts usrsctp's iterator thread walking every endpoint;
+     * done first, as it was, the iterator could still be walking while
+     * usrsctp_close freed this session's endpoint, and unlock a lock in freed
+     * memory: core 0 spinning in sctp_iterator_work until the interrupt
+     * watchdog reset the device, seen on an ESP32-S3 when one of two viewers
+     * went quiet and its session was closed (2026-12-13). */
+    usrsctp_deregister_address(pSctpSession);
 
     SAFE_MEMFREE(*ppSctpSession);
 
