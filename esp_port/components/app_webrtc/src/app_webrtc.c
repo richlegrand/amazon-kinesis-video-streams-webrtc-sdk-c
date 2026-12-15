@@ -3157,6 +3157,7 @@ WEBRTC_STATUS app_webrtc_send_data_channel_message(const char *peer_id,
     PAppWebRTCSession pStreamingSession = NULL;
     UINT32 i;
     int inflight = -1;
+    BOOL sessionGone = FALSE;
 
     CHK(peer_id != NULL && pMessage != NULL && messageLen > 0, STATUS_NULL_ARG);
     CHK(gSampleConfiguration != NULL, STATUS_INVALID_OPERATION);
@@ -3196,18 +3197,19 @@ WEBRTC_STATUS app_webrtc_send_data_channel_message(const char *peer_id,
     MUTEX_UNLOCK(gSampleConfiguration->streamingSessionListReadLock);
 
     if (pStreamingSession == NULL) {
-        /* Say it once per peer. A sender that has not yet noticed the session
-         * is gone keeps calling at its own rate -- a camera at 25 frames a
-         * second turns this into two error lines per frame, and the log stops
-         * being usable exactly when something worth reading is in it. The
-         * caller still gets STATUS_INVALID_ARG on every call and can act on
-         * it; only the repeat is dropped. */
+        /* A session that's gone or closing, which is ordinary: a sender
+         * finds out it closed by sending to it, and requests already on
+         * their way are answered into it (seen when the share link is
+         * switched off). Debug, once per peer -- a camera at 25 frames a
+         * second would otherwise say it every frame. The caller still gets
+         * STATUS_INVALID_ARG every time and can act on it. */
         static char lastMissingPeer[APP_WEBRTC_MAX_SIGNALING_CLIENT_ID_LEN + 1];
         if (STRNCMP(lastMissingPeer, peer_id, SIZEOF(lastMissingPeer)) != 0) {
             STRNCPY(lastMissingPeer, peer_id, SIZEOF(lastMissingPeer) - 1);
             lastMissingPeer[SIZEOF(lastMissingPeer) - 1] = '\0';
-            ESP_LOGE(TAG, "No streaming session found for peer: %s", peer_id);
+            ESP_LOGD(TAG, "No streaming session found for peer: %s", peer_id);
         }
+        sessionGone = TRUE;
         CHK(FALSE, STATUS_INVALID_ARG);
     }
 
@@ -3230,7 +3232,8 @@ WEBRTC_STATUS app_webrtc_send_data_channel_message(const char *peer_id,
 
 CleanUp:
     inflight_exit(inflight);
-    if (STATUS_FAILED(retStatus)) {
+    /* Not an error when the session was simply gone (above). */
+    if (STATUS_FAILED(retStatus) && !sessionGone) {
         ESP_LOGE(TAG, "Failed to send data channel message: 0x%08" PRIx32, (UINT32) retStatus);
     }
     return retStatus;
