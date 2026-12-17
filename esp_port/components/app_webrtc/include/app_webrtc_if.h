@@ -368,10 +368,6 @@ typedef struct {
      * needs the label to know what it just got. */
     const char *(*get_data_channel_label)(void *pDataChannel);
 
-    /* Resize the association's send buffer. It is the throttle, and its right
-     * value depends on message size and on the link. */
-    WEBRTC_STATUS (*set_send_buffer)(void *pDataChannel, int bytes);
-
     /* The association under a channel, for a sender pacing itself
      * (app_webrtc_get_link). */
     WEBRTC_STATUS (*get_link)(void *pDataChannel, uint32_t *buffered, uint32_t *sndbuf,

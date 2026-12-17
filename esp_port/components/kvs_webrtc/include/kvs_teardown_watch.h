@@ -5,15 +5,12 @@
  * seen not to return at all, which strands the session cleanup task and, with
  * it, every later connection attempt. The stages are spread across
  * kvs_pc_destroy_session, closePeerConnection, freePeerConnection and
- * iceAgentShutdown, and a stall leaves no trace: the device simply goes quiet.
+ * iceAgentShutdown.
  *
- * So each stage checks in here, and a timer reports any stage that overstays.
- * That turns a silent device into a line naming the stage and how long it has
- * been sitting there.
- *
- * Logged at WARN on purpose. The kvs_webrtc tag is pinned below INFO for the
- * sake of frame times, so anything quieter would be invisible in exactly the
- * run we need it for.
+ * Each stage is recorded here, silently. A timer checks on the teardown, and
+ * a stage that overstays is reported at WARN with the trail of stages before
+ * it and what every task was doing. A teardown that finishes logs one line at
+ * DEBUG.
  *
  * One teardown is tracked at a time. Session cleanup is serial, so that covers
  * the case this exists for.
@@ -32,7 +29,7 @@ void kvs_teardown_watch_begin(const char *peer);
  * pointer that outlives the teardown -- it is held, not copied. */
 void kvs_teardown_watch_stage(const char *stage);
 
-/* Teardown finished. Quiet again until the next begin. */
+/* Teardown finished. Stops the timer until the next begin. */
 void kvs_teardown_watch_end(void);
 
 /* Log every task and its state, prefixed with why. For naming the holder of a

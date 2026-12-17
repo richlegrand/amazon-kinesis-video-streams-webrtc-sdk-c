@@ -576,6 +576,47 @@ static void inflight_exit(int slot)
     taskEXIT_CRITICAL(&s_inflight_mux);
 }
 
+/* The listed session for peer_id, or NULL. Called with
+ * streamingSessionListReadLock held. */
+static PAppWebRTCSession find_session_locked(const char *peer_id)
+{
+    for (UINT32 i = 0; i < gSampleConfiguration->streamingSessionCount; i++) {
+        PAppWebRTCSession s = gSampleConfiguration->webrtcSessionList[i];
+        if (s != NULL && STRCMP(s->peerId, peer_id) == 0) {
+            return s;
+        }
+    }
+    return NULL;
+}
+
+/* The session for peer_id, marked in use so a teardown waits for
+ * release_session before freeing it. Found and marked under the list lock,
+ * so a session cannot leave the list in between, and never once it is
+ * terminating, so a teardown waiting on the table cannot have new users join
+ * it. NULL if there is no such session or it is terminating; then *slot is
+ * -1. A session with *slot -1 means every in-flight slot was busy, and it
+ * must not be used. gSampleConfiguration must be set. */
+static PAppWebRTCSession acquire_session(const char *peer_id, int *slot)
+{
+    *slot = -1;
+    MUTEX_LOCK(gSampleConfiguration->streamingSessionListReadLock);
+    PAppWebRTCSession s = find_session_locked(peer_id);
+    if (s != NULL) {
+        if (ATOMIC_LOAD_BOOL(&s->terminateFlag)) {
+            s = NULL;
+        } else {
+            *slot = inflight_enter(s);
+        }
+    }
+    MUTEX_UNLOCK(gSampleConfiguration->streamingSessionListReadLock);
+    return s;
+}
+
+static void release_session(int slot)
+{
+    inflight_exit(slot);
+}
+
 static int inflight_count(PAppWebRTCSession session, const char **task)
 {
     int n = 0;
@@ -950,6 +991,13 @@ static BOOL any_terminated_locked(PSampleConfiguration pSampleConfiguration)
     return FALSE;
 }
 
+/* Whether a session was offered at least age ago and never connected. */
+static BOOL offer_stuck_for(PAppWebRTCSession s, UINT64 now, UINT64 age)
+{
+    return !ATOMIC_LOAD_BOOL(&s->everConnected) && s->offerReceiveTime != 0 &&
+        now - s->offerReceiveTime >= age;
+}
+
 STATUS sessionCleanupWait(PSampleConfiguration pSampleConfiguration, bool isSignalingOnly)
 {
     ENTERS();
@@ -971,11 +1019,11 @@ STATUS sessionCleanupWait(PSampleConfiguration pSampleConfiguration, bool isSign
         /* Reclaim sessions whose offer was never answered. They are not
          * failed and not disconnected -- they never connected at all -- so
          * nothing else marks them, and each one holds a slot permanently. */
+        UINT64 now = GETTIME();
         for (i = 0; i < pSampleConfiguration->streamingSessionCount; ++i) {
             PAppWebRTCSession pCandidate = pSampleConfiguration->webrtcSessionList[i];
             if (pCandidate != NULL && !ATOMIC_LOAD_BOOL(&pCandidate->terminateFlag) &&
-                !ATOMIC_LOAD_BOOL(&pCandidate->everConnected) && pCandidate->offerReceiveTime != 0 &&
-                GETTIME() - pCandidate->offerReceiveTime > APP_WEBRTC_OFFER_ANSWER_TIMEOUT) {
+                offer_stuck_for(pCandidate, now, APP_WEBRTC_OFFER_ANSWER_TIMEOUT)) {
                 ESP_LOGW(TAG, "Peer %s never answered the offer; reclaiming its session slot", pCandidate->peerId);
                 ATOMIC_STORE_BOOL(&pCandidate->terminateFlag, TRUE);
             }
@@ -1457,8 +1505,7 @@ STATUS signalingMessageReceived(UINT64 customData, webrtc_message_t* pWebRtcMess
             /*
              * For viewer, session should already exist. Use unified interface to process the answer.
              */
-            /* LOCAL PATCH (BitBang): route the answer to the session it
-             * belongs to. pAppWebRTCSession was already resolved from
+            /* Route the answer to the session it belongs to. pAppWebRTCSession was already resolved from
              * peer_client_id through the hash table above; this used to
              * overwrite it with webrtcSessionList[0], which is right only
              * while exactly one session exists. With two, every answer lands
@@ -2269,7 +2316,7 @@ CleanUp:
     return retStatus;
 }
 
-/* LOCAL PATCH (BitBang): make room for a new viewer when every slot is taken.
+/* Make room for a new viewer when every slot is taken.
  *
  * A full device used to refuse outright, and what fills it is often not
  * viewers: a phone that wakes reconnects before its old session has been
@@ -2301,11 +2348,7 @@ static BOOL make_room_locked(PSampleConfiguration pSampleConfiguration)
 
     for (UINT32 i = 0; i < pSampleConfiguration->streamingSessionCount; ++i) {
         PAppWebRTCSession s = pSampleConfiguration->webrtcSessionList[i];
-        if (s == NULL) {
-            continue;
-        }
-        if (ATOMIC_LOAD_BOOL(&s->everConnected) || s->offerReceiveTime == 0 ||
-            now - s->offerReceiveTime < APP_WEBRTC_STUCK_OFFER_AGE) {
+        if (s == NULL || !offer_stuck_for(s, now, APP_WEBRTC_STUCK_OFFER_AGE)) {
             continue;
         }
         if (oldest == NULL || s->offerReceiveTime < oldest->offerReceiveTime) {
@@ -2428,7 +2471,7 @@ int app_webrtc_trigger_offer(char *pPeerId)
             CHK(FALSE, STATUS_INTERNAL_ERROR);
         }
 
-        /* LOCAL PATCH (BitBang): create a data channel before the offer.
+        /* Create the data channels before the offer.
          *
          * Nothing in this SDK or its examples ever calls create_data_channel,
          * because it is built for media -- so a data-channel-only device
@@ -3029,8 +3072,8 @@ static PAppWebRTCSession find_session_by_peer_id(const char *peer_id)
  * That window is the only place a data channel can still reach the SDP, and it
  * runs before any application code has a peer id -- so the application cannot
  * call app_webrtc_create_data_channel in time to influence it. Declaring the
- * settings up front is the way to reach it. A single channel for now; a list
- * is what a second one will need. */
+ * settings up front is the way to reach it. Up to
+ * APP_WEBRTC_MAX_DECLARED_CHANNELS, created in the order declared. */
 WEBRTC_STATUS app_webrtc_declare_data_channel(const char *label,
                                               const app_webrtc_data_channel_init_t *pInit)
 {
@@ -3061,15 +3104,6 @@ WEBRTC_STATUS app_webrtc_declare_data_channel(const char *label,
     return WEBRTC_STATUS_SUCCESS;
 }
 
-WEBRTC_STATUS app_webrtc_set_send_buffer(void *pDataChannel, int bytes)
-{
-    if (gWebRtcAppConfig.peer_connection_if == NULL ||
-        gWebRtcAppConfig.peer_connection_if->set_send_buffer == NULL) {
-        return WEBRTC_STATUS_NOT_IMPLEMENTED;
-    }
-    return gWebRtcAppConfig.peer_connection_if->set_send_buffer(pDataChannel, bytes);
-}
-
 WEBRTC_STATUS app_webrtc_get_link(const char *peer_id, void *pDataChannel, app_webrtc_link_t *out)
 {
     PAppWebRTCSession session = NULL;
@@ -3083,25 +3117,9 @@ WEBRTC_STATUS app_webrtc_get_link(const char *peer_id, void *pDataChannel, app_w
         return WEBRTC_STATUS_NOT_IMPLEMENTED;
     }
 
-    /* Found and marked in use under the list lock, as a send is: the channel
-     * belongs to the session, and a teardown frees both. */
-    MUTEX_LOCK(gSampleConfiguration->streamingSessionListReadLock);
-    for (UINT32 i = 0; i < gSampleConfiguration->streamingSessionCount; ++i) {
-        if (gSampleConfiguration->webrtcSessionList[i] != NULL &&
-            STRCMP(gSampleConfiguration->webrtcSessionList[i]->peerId, peer_id) == 0) {
-            session = gSampleConfiguration->webrtcSessionList[i];
-            break;
-        }
-    }
-    if (session != NULL) {
-        if (ATOMIC_LOAD_BOOL(&session->terminateFlag)) {
-            session = NULL;
-        } else {
-            inflight = inflight_enter(session);
-        }
-    }
-    MUTEX_UNLOCK(gSampleConfiguration->streamingSessionListReadLock);
-
+    /* Held in use, as a send is: the channel belongs to the session, and a
+     * teardown frees both. */
+    session = acquire_session(peer_id, &inflight);
     if (session == NULL) {
         return WEBRTC_STATUS_INVALID_ARG;
     }
@@ -3110,7 +3128,7 @@ WEBRTC_STATUS app_webrtc_get_link(const char *peer_id, void *pDataChannel, app_w
     }
     WEBRTC_STATUS st = gWebRtcAppConfig.peer_connection_if->get_link(
         pDataChannel, &out->buffered, &out->sndbuf, &out->peer_rwnd, &out->quiet_ms, &out->ack_wait_ms);
-    inflight_exit(inflight);
+    release_session(inflight);
     return st;
 }
 
@@ -3166,14 +3184,11 @@ WEBRTC_STATUS app_webrtc_close_peer(const char *peer_id)
     }
 
     MUTEX_LOCK(pSampleConfiguration->streamingSessionListReadLock);
-    for (UINT32 i = 0; i < pSampleConfiguration->streamingSessionCount; ++i) {
-        PAppWebRTCSession pSession = pSampleConfiguration->webrtcSessionList[i];
-        if (pSession != NULL && STRCMP(pSession->peerId, peer_id) == 0) {
-            ESP_LOGI(TAG, "Closing session for peer %s at the application's request", peer_id);
-            ATOMIC_STORE_BOOL(&pSession->terminateFlag, TRUE);
-            found = TRUE;
-            break;
-        }
+    PAppWebRTCSession pSession = find_session_locked(peer_id);
+    if (pSession != NULL) {
+        ESP_LOGI(TAG, "Closing session for peer %s at the application's request", peer_id);
+        ATOMIC_STORE_BOOL(&pSession->terminateFlag, TRUE);
+        found = TRUE;
     }
     MUTEX_UNLOCK(pSampleConfiguration->streamingSessionListReadLock);
 

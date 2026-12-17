@@ -398,17 +398,6 @@ PUBLIC_API STATUS defaultCreateThreadExPri(PTID pThreadId, PCHAR threadName, UIN
     return defaultCreateThreadPri(pThreadId, threadName, threadSize, joinable, start, prio, args);
 }
 
-/* Same, with the stack taken from PSRAM. Internal RAM is the scarce pool and
- * it fragments; a 32 KB stack is the largest single thing asked of it, and
- * failing to get one fails a whole connection. Whether a thread can afford to
- * live out there depends on what runs on its stack, so this is opt-in per call
- * site rather than a global default. */
-PUBLIC_API STATUS defaultCreateThreadExPriPsram(PTID pThreadId, PCHAR threadName, UINT32 threadSize, BOOL joinable, startRoutine start, INT32 prio,
-                                                PVOID args)
-{
-    return defaultCreateThreadPriExt(pThreadId, threadName, threadSize, joinable, start, prio, args);
-}
-
 PUBLIC_API STATUS defaultJoinThread(TID threadId, PVOID* retVal)
 {
     STATUS retStatus = STATUS_SUCCESS;
@@ -551,7 +540,6 @@ createThread globalCreateThread = defaultCreateThread;
 createThreadEx globalCreateThreadEx = defaultCreateThreadEx;
 createThreadExExt globalCreateThreadExExt = defaultCreateThreadExExt;
 createThreadExPri globalCreateThreadExPri = defaultCreateThreadExPri;
-createThreadExPri globalCreateThreadExPriPsram = defaultCreateThreadExPriPsram;
 threadSleep globalThreadSleep = defaultThreadSleep;
 threadSleepUntil globalThreadSleepUntil = defaultThreadSleepUntil;
 joinThread globalJoinThread = defaultJoinThread;

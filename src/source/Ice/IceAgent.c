@@ -2,11 +2,9 @@
  * Ice Agent APIs
  */
 #define LOG_CLASS "IceAgent"
-#include "kvs_instrumentation.h"
 #include "../Include_i.h"
 #include "esp_log.h"
 #include "kvs_teardown_watch.h"
-#include "esp_timer.h"
 
 // https://developer.mozilla.org/en-US/docs/Web/API/RTCIceCandidate/candidate
 // https://tools.ietf.org/html/rfc5245#section-15.1
@@ -195,17 +193,13 @@ STATUS freeIceAgent(PIceAgent* ppIceAgent)
             pCurNode = pCurNode->pNext;
 
             if (pIceCandidate->iceCandidateType == ICE_CANDIDATE_TYPE_RELAYED) {
-                kvs_teardown_watch_stage("freeIce: freeTurnConnection");
                 CHK_LOG_ERR(freeTurnConnection(&pIceCandidate->pTurnConnection));
             }
         }
     }
 
     if (pIceAgent->pConnectionListener != NULL) {
-        /* Joins the connListener thread. */
-        kvs_teardown_watch_stage("freeIce: freeConnectionListener");
         CHK_LOG_ERR(freeConnectionListener(&pIceAgent->pConnectionListener));
-        kvs_teardown_watch_stage("freeIce: candidate pairs");
     }
 
     if (pIceAgent->iceCandidatePairs != NULL) {
@@ -801,19 +795,8 @@ STATUS iceAgentSendPacket(PIceAgent pIceAgent, PBYTE pBuffer, UINT32 bufferLen)
     CHK(pIceAgent != NULL && pBuffer != NULL, STATUS_NULL_ARG);
     CHK(bufferLen != 0, STATUS_INVALID_ARG);
 
-    /* This lock is also held by the ICE state machine and by the code that
-     * answers the peer's connectivity checks. Under load the data path takes
-     * it a thousand-odd times per second, so time both the wait for it and
-     * the send itself: it is a candidate both for the send costing four times
-     * a bare sendto, and for the peer's checks going unanswered for seconds. */
-#if KVS_INSTR
-    int64_t t_enter = esp_timer_get_time();
-#endif
     MUTEX_LOCK(pIceAgent->lock);
     locked = TRUE;
-#if KVS_INSTR
-    int64_t t_locked = esp_timer_get_time();
-#endif
 
     /* Do not proceed if ice is shutting down */
     CHK(!ATOMIC_LOAD_BOOL(&pIceAgent->shutdown), retStatus);
@@ -832,42 +815,8 @@ STATUS iceAgentSendPacket(PIceAgent pIceAgent, PBYTE pBuffer, UINT32 bufferLen)
         pTurnConnection = pIceAgent->pDataSendingIceCandidatePair->local->pTurnConnection;
     }
 
-#if KVS_INSTR
-    int64_t t_s0 = esp_timer_get_time();
-#endif
     retStatus = iceUtilsSendData(pBuffer, bufferLen, &pIceAgent->pDataSendingIceCandidatePair->remote->ipAddress,
                                  pIceAgent->pDataSendingIceCandidatePair->local->pSocketConnection, pTurnConnection, isRelay);
-#if KVS_INSTR
-    {
-        static int64_t sumWait, sumSend, windowStart, worstSend;
-        static UINT32 n, slow;
-        int64_t now = esp_timer_get_time();
-        int64_t sendUs = now - t_s0;
-        sumWait += t_locked - t_enter;
-        sumSend += sendUs;
-        n++;
-        /* The mean hides what matters here. socketSendDataWithRetry sleeps
-         * 50 ms when lwIP is out of buffers, so a handful of sends taking
-         * tens of milliseconds looks the same on average as every send being
-         * uniformly slow -- and the two have completely different fixes. */
-        if (sendUs > 2000) {
-            slow++;
-        }
-        if (sendUs > worstSend) {
-            worstSend = sendUs;
-        }
-        if (windowStart == 0) {
-            windowStart = t_enter;
-        } else if (now - windowStart > 5000000) {
-            KVS_INSTR_LOGW("ice", "send path: lock %.2f ms + socket %.2f ms avg, worst %.1f ms, %u over 2 ms, of %u",
-                           sumWait / 1000.0 / n, sumSend / 1000.0 / n, worstSend / 1000.0,
-                           (unsigned) slow, (unsigned) n);
-            sumWait = sumSend = worstSend = 0;
-            n = slow = 0;
-            windowStart = now;
-        }
-    }
-#endif
 
     if (STATUS_FAILED(retStatus)) {
         DLOGW("iceUtilsSendData failed with 0x%08x", retStatus);
@@ -2492,9 +2441,9 @@ STATUS iceAgentReadyStateSetup(PIceAgent pIceAgent)
     }
 
     CHK_STATUS(getIpAddrStr(&pIceAgent->pDataSendingIceCandidatePair->local->ipAddress, ipAddrStr, ARRAY_SIZE(ipAddrStr)));
-    /* ESP_LOGI, not DLOGP: the KVS logger is held at WARN in our builds, and
-     * which route a session took is the first question when one of them
-     * stalls while another, a new tab on the same device, does not. */
+    /* With addresses, which the SDK's line below lacks: which route a session
+     * took is the first question when one of them stalls while another, a new
+     * tab on the same device, does not. */
     {
         CHAR remoteStr[KVS_IP_ADDRESS_STRING_BUFFER_LEN] = "?";
         (VOID) getIpAddrStr(&pIceAgent->pDataSendingIceCandidatePair->remote->ipAddress, remoteStr, ARRAY_SIZE(remoteStr));
@@ -2796,45 +2745,7 @@ STATUS handleStunPacket(PIceAgent pIceAgent, PBYTE pBuffer, UINT32 bufferLen, PS
     stunPacketType = (UINT16) getInt16(*((PUINT16) pBuffer));
 
     switch (stunPacketType) {
-        case STUN_PACKET_TYPE_BINDING_REQUEST: {
-            /* The peer's connectivity checks. A browser marks the
-             * connection disconnected when these stop being answered, so
-             * if the task that reads this socket is starved the peer sees
-             * a dead path with nothing wrong with the link.
-             *
-             * The gaps between arrivals are the measurement that catches
-             * that. The peer sends at a steady rate, so a long gap
-             * followed by a short one means checks sat in the socket
-             * buffer while we were busy elsewhere -- a delay that happens
-             * entirely before this function runs, and that the reply time
-             * below therefore cannot see. Reply time covers only our own
-             * turnaround once the packet is in hand.
-             *
-             * Every socket shares these counters and nothing locks them,
-             * so a report can be off by a check or two and two sockets can
-             * both print one. Read the gaps as pooled across candidate
-             * pairs: a very short one usually means two pairs arriving
-             * together rather than a burst after a stall. Fine for
-             * watching a trend, not a place to draw a conclusion from a
-             * single window. */
-#if KVS_INSTR
-            static UINT64 lastReq, lastReport;
-            static UINT64 worstGap, bestGap, worstReply, replySum;
-            static UINT32 reqCount, replyCount;
-            UINT64 reqAt = GETTIME();
-            if (lastReq != 0) {
-                UINT64 gap = reqAt - lastReq;
-                if (gap > worstGap) {
-                    worstGap = gap;
-                }
-                if (bestGap == 0 || gap < bestGap) {
-                    bestGap = gap;
-                }
-            }
-            lastReq = reqAt;
-            reqCount++;
-#endif
-
+        case STUN_PACKET_TYPE_BINDING_REQUEST:
             connectivityCheckRequestsReceived++;
             CHK_STATUS(deserializeStunPacket(pBuffer, bufferLen, (PBYTE) pIceAgent->localPassword,
                                              (UINT32) STRLEN(pIceAgent->localPassword) * SIZEOF(CHAR), &pStunPacket));
@@ -2854,32 +2765,6 @@ STATUS handleStunPacket(PIceAgent pIceAgent, PBYTE pBuffer, UINT32 bufferLen, PS
                                               (UINT32) STRLEN(pIceAgent->localPassword) * SIZEOF(CHAR), pIceAgent, pIceCandidate, pSrcAddr));
 
             connectivityCheckResponsesSent++;
-#if KVS_INSTR
-            {
-                UINT64 replyIn = GETTIME() - reqAt;
-                replySum += replyIn;
-                replyCount++;
-                if (replyIn > worstReply) {
-                    worstReply = replyIn;
-                }
-                if (lastReport == 0) {
-                    lastReport = reqAt;
-                } else if (reqAt - lastReport > 10 * HUNDREDS_OF_NANOS_IN_A_SECOND) {
-                    KVS_INSTR_LOGW("ice", "peer checks: %u in %llus, answered %u, gap %llu-%llums,"
-                             " reply avg %llums worst %llums",
-                             (unsigned) reqCount,
-                             (unsigned long long) ((reqAt - lastReport) / HUNDREDS_OF_NANOS_IN_A_SECOND),
-                             (unsigned) replyCount,
-                             (unsigned long long) (bestGap / HUNDREDS_OF_NANOS_IN_A_MILLISECOND),
-                             (unsigned long long) (worstGap / HUNDREDS_OF_NANOS_IN_A_MILLISECOND),
-                             (unsigned long long) (replySum / replyCount / HUNDREDS_OF_NANOS_IN_A_MILLISECOND),
-                             (unsigned long long) (worstReply / HUNDREDS_OF_NANOS_IN_A_MILLISECOND));
-                    lastReport = reqAt;
-                    reqCount = replyCount = 0;
-                    worstGap = bestGap = worstReply = replySum = 0;
-                }
-            }
-#endif
             // return early if there is no candidate pair. This can happen when we get connectivity check from the peer
             // before we receive the answer.
             CHK_STATUS(findIceCandidatePairWithLocalSocketConnectionAndRemoteAddr(pIceAgent, pSocketConnection, pSrcAddr, TRUE, &pIceCandidatePair));
@@ -2889,12 +2774,9 @@ STATUS handleStunPacket(PIceAgent pIceAgent, PBYTE pBuffer, UINT32 bufferLen, PS
             if (!pIceCandidatePair->nominated) {
                 CHK_STATUS(getStunAttribute(pStunPacket, STUN_ATTRIBUTE_TYPE_USE_CANDIDATE, &pStunAttr));
                 if (pStunAttr != NULL) {
-                    /* ESP_LOGW: which pair won decides what any throughput
-                     * number means. A relayed path and a direct one are not
-                     * the same measurement, and at DLOGI this was invisible. */
-                    KVS_INSTR_LOGW("ice", "nominated pair: local %s (%s:%s)",
-                             iceAgentGetCandidateTypeStr(pIceCandidatePair->local->iceCandidateType),
-                             pIceCandidatePair->local->id, pIceCandidatePair->remote->id);
+                    DLOGI("received candidate with USE_CANDIDATE flag, local candidate type %s(%s:%s).",
+                          iceAgentGetCandidateTypeStr(pIceCandidatePair->local->iceCandidateType), pIceCandidatePair->local->id,
+                          pIceCandidatePair->remote->id);
                     pIceCandidatePair->nominated = TRUE;
                 }
             }
@@ -2915,7 +2797,6 @@ STATUS handleStunPacket(PIceAgent pIceAgent, PBYTE pBuffer, UINT32 bufferLen, PS
                 DLOGD("going to change the data sending ice candidate pair.");
             }
             break;
-        }
 
         case STUN_PACKET_TYPE_BINDING_RESPONSE_SUCCESS:
             connectivityCheckResponsesReceived++;

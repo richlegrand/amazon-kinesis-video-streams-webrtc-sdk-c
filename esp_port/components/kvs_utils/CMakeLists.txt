@@ -50,6 +50,7 @@ idf_component_register(
 
 # -O2 runs analysis that -Og does not, and this SDK's STRNCPY macro trips
 # stringop-truncation throughout. The call sites are vendor code and the
-# truncation is intended there, so the warning is downgraded for this
-# component only -- our own components keep it fatal.
+# truncation is intended there, so the warning is downgraded here and in
+# app_webrtc and kvs_webrtc, which use the same macro. Private to each rather
+# than exported, so components that depend on these keep it fatal.
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-error=stringop-truncation)

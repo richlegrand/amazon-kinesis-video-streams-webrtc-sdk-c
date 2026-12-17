@@ -5,116 +5,28 @@
 #ifndef __KINESIS_VIDEO_WEBRTC_CLIENT_SCTP_SCTP__
 #define __KINESIS_VIDEO_WEBRTC_CLIENT_SCTP_SCTP__
 
-/* How long sctpSessionWriteMessage will wait for send-buffer space before
- * giving up on a message, and how often it re-checks. The socket is
- * non-blocking; without this the caller has no backpressure signal. */
 /* How often usrsctp_handle_timers is driven. usrsctp's own timer thread
  * uses 10ms; anything much coarser delays retransmission. */
 #define SCTP_TIMER_INTERVAL_MS       10
 
-/* Send buffer, in bytes.
+/* Send buffer, in bytes, and the producer's throttle: a send blocks until the
+ * buffer has room for the whole message, so this sets how far a producer can
+ * run ahead of the link.
  *
- * This is the throttle. A producer blocks when it cannot get a contiguous gap
- * here, so the buffer size sets the rate at which the transport will accept
- * work, and that rate is what determines whether the peer's connectivity
- * checks survive.
+ * On a LAN anything above the bandwidth-delay product is standing queue, and
+ * throughput was flat from 32 KB to 192 KB. On a relayed cellular path (srtt
+ * about 170 ms) the buffer is the ceiling, and 48 KB carried about 250 KB/s
+ * where 32 KB would carry about 190. 48 KB trades some latency on the fast
+ * path for throughput on the slow one. It must also exceed the largest
+ * message, since usrsctp refuses a message bigger than the buffer outright.
  *
- * A 256 KB diagnostic confirmed this is doing real work: at that size the
- * producer ran well ahead of the link and connectivity checks degraded badly,
- * two disconnections and several windows with no responses at all.
- *
- * Measured with the camera, whose messages are 8200 bytes through the HTTP
- * bridge:
- *
- *     64 KB -> 354 KB/s, 23 fps, ICE gaps 3.7 to 7.7 s   (too fast)
- *     32 KB -> 220 KB/s, 14 fps, ICE gaps at the peer's own cadence
- *     48 KB -> interpolated near 290, which is where the benchmark's rate
- *              sweep put the knee
- *
- * 64 also made the throttle depend on message size -- the benchmark's 16 KB
- * messages self-limited at 284 while the camera's 8 KB ones ran to 354,
- * because a larger message needs a larger gap and so blocks sooner. Smaller
- * buffers narrow that difference.
- *
- * Two floors constrain how far this can go. A
- * message larger than the buffer is refused outright with EMSGSIZE rather than
- * queued, and the largest here is 8200 bytes through the HTTP bridge. And it
- * must exceed the bandwidth-delay product or it caps throughput rather than
- * latency -- roughly 33 KB on a 200 ms path at these rates, so this is at the
- * edge for a remote peer and should be watched there. */
-/* This is a latency knob on a fast path and a throughput floor on a slow one,
- * and the two want different values.
- *
- * Swept flat out on a LAN, throughput was flat from 32 KB to 192 KB while cwnd
- * tracked the buffer all the way to 123,660 -- so above the bandwidth-delay
- * product, which is about 4 KB at 15 ms, every extra byte is standing queue.
- * 32 KB is roughly 120 ms of queued video against 48 KB's 180 ms, and measured
- * on the camera it cost no throughput at all.
- *
- * On a relayed cellular path the same buffer is the ceiling instead: srtt is
- * about 170 ms, cwnd sat at 45,000 to 49,859 pressed against 48 KB, and 42 KB
- * in flight is what 247 KB/s required. 32 KB there predicts about 188 KB/s,
- * roughly 16 fps down to 12.
- *
- * 48 KB stayed for a while on that reasoning -- its cost is latency on the
- * fast path while 32 KB's cost is throughput on the slow one, and the slow
- * path has no margin -- with sizing from the measured srtt named as the real
- * answer. Both halves of that turned out to be wrong, and the note below
- * records what replaced them. The measurements above stand; it is the
- * conclusion drawn from them that did not. */
+ * Sizing it from the measured srtt was tried and does not work: srtt grows
+ * with the queue the buffer itself creates. */
 #define SCTP_SESSION_SNDBUF_BYTES    (48 * 1024)
 #define SCTP_TIMER_THREAD_STACK_SIZE (8 * 1024)
 
-/* Fixed, after an afternoon of trying to size it from srtt and failing three
- * distinct ways. Recorded because the idea is tempting and each failure was
- * only obvious afterwards.
- *
- * The premise was that throughput equals buffer over srtt, so a full buffer
- * means the buffer is the constraint. That is Little's Law, and when the
- * buffer is full it holds whatever is actually limiting -- srtt simply grows
- * to absorb whatever is added. Grown 49 to 134 KB, srtt went 188 to 438 and
- * throughput moved 25%. A lifted ceiling moves throughput with the buffer;
- * that is what queueing looks like instead.
- *
- * Sizing from srtt is circular, because a bigger buffer queues more and the
- * formula reads its own queue as permission to grow again. Sizing from the
- * minimum srtt breaks that loop but not the problem: the minimum is only
- * honest while nothing is queued, and on a saturated link it drifted 63 ms to
- * 308 in 47 seconds, taking the buffer to its ceiling.
- *
- * The third failure is the one that killed it. When the access point signal
- * fell 8 dB, retransmit timeouts drove cwnd to a single MTU -- and srtt rose
- * with them, so the tuner grew the buffer 65 KB to 115 KB while the window
- * was 4,848 bytes, ending at 160 KB behind a 1,212 byte window with nothing
- * in flight. A buffer larger than the window can drain does not hold frames,
- * it delays them and then loses them. Frame rate went 19 to 7.7.
- *
- * Refusing to grow while cwnd is small was tried and does not work either:
- * the growth happens while the window is still healthy and the collapse comes
- * after, so the rule loses the race. Worse, the extra data in flight on a
- * lossy link plausibly helps cause the collapse it is reacting to.
- *
- * What actually drives the long low-frame-rate stretches is the radio, not
- * this number: rssi steady at -42 for 150 seconds at 18 fps, then -50, and
- * the frame rate follows about 30 seconds later with frame size unchanged.
- * No send buffer addresses that. The tuner was not solving the problem, it
- * was adding a failure mode on top of it.
- *
- * So 48 KB stands on the sweeps above, which are the only measurements here
- * taken against a path that was not moving underneath them. Anything that
- * replaces it wants a controlled comparison, and the health line below is
- * what would make one possible.
- *
- * The real answer to a link that cannot carry what the camera offers is to
- * offer less. That is rate adaptation, and it lives in the camera rather than
- * here. */
-
-/* How often transport health is printed, regardless of anything changing.
-   Slow enough not to crowd a long observation, fast enough to resolve a swing
-   that takes tens of seconds. */
-#define SCTP_SNDBUF_REPORT_INTERVAL_US   (10 * 1000 * 1000)
-/* Only used to report the standing queue. */
-#define SCTP_SRTT_MIN_WINDOW_US          (30 * 1000 * 1000)
+/* How often the debug-level transport health line is printed. */
+#define SCTP_HEALTH_REPORT_INTERVAL_US (10 * 1000 * 1000)
 
 #define SCTP_SEND_BUFFER_RETRY_MS    2
 
@@ -136,9 +48,7 @@
  * Both are measured against the clock. 15 s on the ordered channel rides out
  * a stall of a few seconds: held to 5 s, a 4-5 s stall in which the browser
  * acknowledged nothing dropped a 124-byte frame from the middle of an HTTP
- * reply (2026-10-10). 875 ms on the unordered one is what video was tuned
- * against: a nominal 250 ms counted in 2 ms sleeps, which ran about 3.5 times
- * slower than the clock.
+ * reply. 875 ms on the unordered one is what video was tuned against.
  *
  * Either wait also ends as soon as the session starts closing
  * (SctpSessionCallbacks.pClosing), so a teardown never waits it out. */
@@ -152,37 +62,13 @@ extern "C" {
 #endif
 
 // 1200 - 12 (SCTP header Size)
-/* Must stay under what one DTLS record can carry, because an SCTP packet
- * has to travel as a single datagram.
- *
- * With the DTLS MTU at 1440, a GCM record spends 13 bytes on the header, 8 on
- * the explicit nonce and 16 on the tag, leaving about 1403. 1360 keeps margin
- * for that arithmetic being slightly off, which matters because getting it
- * wrong fails silently -- see below.
- *
- * Dtls_mbedtls.c sets the DTLS MTU to DEFAULT_MTU_SIZE_BYTES (1200) and
- * then, in dtlsSessionPutApplicationData, splits anything larger than
- * mbedtls_ssl_get_max_out_record_payload() across several records. For
- * AES-GCM that limit is about 1163 -- 1200 less a 13-byte record header,
- * an 8-byte explicit nonce and a 16-byte tag. At 1188 a full-size SCTP
- * packet exceeded it, was split, and both halves were discarded by the
- * peer as malformed, with no error anywhere.
- *
- * Small messages fit in one packet and survived, so this only appeared
- * once a message was large enough for usrsctp to fragment. 1100 leaves
- * room for ciphersuites with more overhead than GCM. */
-/* Sized for the worst path, not the best. A relayed cellular connection
- * carries, per packet: 28 bytes of IP and UDP to the relay, up to 36 for a
- * TURN Send indication, and about 29 of DTLS record overhead. At 1360 that
- * totals 1453 and does not fit a 1400 byte cellular MTU -- every full-size
- * packet is lost, cwnd sits at one MTU, and nothing streams while small
- * messages still get through. Path MTU discovery is disabled here, so
- * nothing adapts.
- *
- * 1200 is what libwebrtc uses for SCTP over DTLS, and for the same reason:
- * it clears a 1280 byte path with room for every layer above. It costs
- * about 12% of the payload per packet on a LAN, which is the price of
- * working on every path rather than the fastest one. */
+/* The path MTU handed to usrsctp, which adds its 12-byte common header to it.
+ * An SCTP packet must travel as one DTLS record in one datagram: a record
+ * split across two is discarded by the peer with no error anywhere. 1200 is
+ * what libwebrtc uses for SCTP over DTLS. It fits a DTLS record
+ * (Dtls_mbedtls.c, DTLS_MTU_SIZE_BYTES) and leaves room for DTLS, TURN, UDP
+ * and IP overhead on a path well under 1500, such as a relayed cellular link.
+ * Path MTU discovery is off, so nothing adapts if this is too big. */
 #define SCTP_MTU                         1200
 
 /* Outbound DATA packets remembered for the no-progress report. */
@@ -194,9 +80,6 @@ extern "C" {
  * there to describe. */
 #define SCTP_NO_PROGRESS_REPORT_MS       5000
 
-/* CONFIG_BITBANG_TEST_WEDGE_AFTER_S: outbound packets above this size are
- * dropped, the shape of the 2026-11-15 stall. */
-#define SCTP_TEST_WEDGE_BYTES            600
 #define SCTP_ASSOCIATION_DEFAULT_PORT    5000
 #define SCTP_DCEP_HEADER_LENGTH          12
 #define SCTP_DCEP_LABEL_LEN_OFFSET       8
@@ -271,18 +154,8 @@ typedef struct {
      * the radio, or whatever is keeping packets from being processed -- and
      * the timeout is self-inflicted. */
     volatile INT64 lastInboundUs;
-    /* The send buffer in force, and when it was last reconsidered. */
-    UINT32 sndBufBytes;
-
+    /* When the debug-level health line was last printed. */
     INT64 lastReportUs;
-    /* Smallest srtt seen recently, reported so the standing queue is visible
-       as srtt minus this. Not used to size anything: the minimum is only
-       honest while nothing is queued, and on a saturated link it drifts --
-       measured going 63 ms to 308 in 47 seconds. It is a readout, not an
-       input. */
-    UINT32 srttMinCurMs;
-    UINT32 srttMinPrevMs;
-    INT64 srttWindowStartUs;
 
     /* Whether the peer is acknowledging what we send, read off the packets
      * themselves (sctpTrackOutbound, sctpTrackInbound): the highest DATA TSN
@@ -316,8 +189,6 @@ typedef struct {
     } outRing[SCTP_OUT_RING_SIZE];
     volatile UINT32 outRingNext;
     UINT32 stallReportedMs;
-
-    INT64 createdUs;
 } SctpSession, *PSctpSession;
 
 STATUS initSctpSession();
@@ -325,10 +196,8 @@ VOID deinitSctpSession();
 STATUS createSctpSession(PSctpSessionCallbacks, PSctpSession*);
 STATUS freeSctpSession(PSctpSession*);
 STATUS putSctpPacket(PSctpSession, PBYTE, UINT32);
-STATUS sctpSessionGetStats(PSctpSession, PUINT32, PUINT32, PUINT32, PUINT32, PUINT32);
 STATUS sctpSessionGetLink(PSctpSession, PUINT32, PUINT32, PUINT32, PUINT32, PUINT32);
 STATUS sctpSessionWriteMessage(PSctpSession, UINT32, BOOL, PBYTE, UINT32, PRtcDataChannelInit);
-STATUS sctpSessionSetSendBuffer(PSctpSession, INT32);
 STATUS sctpSessionWriteDcep(PSctpSession, UINT32, PCHAR, UINT32, PRtcDataChannelInit);
 
 // Callbacks used by usrsctp

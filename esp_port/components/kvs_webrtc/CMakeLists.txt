@@ -210,17 +210,5 @@ if (CONFIG_PREFER_DYNAMIC_ALLOCS)
     add_definitions(-DPREFER_DYNAMIC_ALLOCS=1)
 endif()
 
-# -O2 runs analysis that -Og does not, and this SDK's STRNCPY macro trips
-# stringop-truncation throughout. The call sites are vendor code and the
-# truncation is intended there, so the warning is downgraded for this
-# component only -- our own components keep it fatal.
+# See kvs_utils/CMakeLists.txt.
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-error=stringop-truncation)
-
-# Matches esp_usrsctp: the timed association lock is declared in usrsctp's
-# headers and implemented here, so both sides need the same define.
-if(CONFIG_KVS_TRANSPORT_INSTRUMENTATION)
-    target_compile_definitions(${COMPONENT_LIB} PUBLIC SCTP_TCB_LOCK_TIMING)
-    # See esp_usrsctp/CMakeLists.txt: on rather than off costs a branch at every
-    # SCTPDBG site in the packet path, and prints nothing either way.
-    target_compile_definitions(${COMPONENT_LIB} PUBLIC SCTP_DEBUG=1)
-endif()

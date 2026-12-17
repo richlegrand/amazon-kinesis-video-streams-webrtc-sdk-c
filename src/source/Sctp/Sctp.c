@@ -1,12 +1,7 @@
 #define LOG_CLASS "SCTP"
-#include "kvs_instrumentation.h"
-/* esp_timer_get_time. Used by the instrumented timing below, and by the
- * send-buffer warning, which is not instrumentation -- it reports a frame
- * being dropped and has to be there in a normal build. */
 #include "esp_timer.h"
 #include "../Include_i.h"
 #include "esp_log.h"
-#include "sdkconfig.h"
 
 /* -- acknowledgement progress (Sctp.h, ackSentHigh) ------------------------
  *
@@ -198,21 +193,13 @@ STATUS configureSctpSocket(struct socket* socket)
     // delays are introduced, at the cost of more packets in the network.
     CHK(usrsctp_setsockopt(socket, IPPROTO_SCTP, SCTP_NODELAY, &valueOn, SIZEOF(valueOn)) == 0, STATUS_SCTP_SESSION_SETUP_FAILED);
 
-    /* Set the path MTU on the endpoint, before there is an association.
-     *
-     * There is a second SCTP_PEER_ADDR_PARAMS call further down, after
-     * usrsctp_connect. That one cannot work: an AF_CONN destination starts at
-     * an MTU of 1280, the association's smallest_mtu is initialized from it,
-     * and the post-connect path only ever lowers smallest_mtu
-     * (sctp_usrreq.c, "if (net->mtu < stcb->asoc.smallest_mtu)"). Raising it
-     * to SCTP_MTU there is silently a no-op.
-     *
-     * With no association the same option lands on inp->sctp_ep.default_mtu,
-     * which sctp_init_asoc copies into asoc->default_mtu, which is what the
-     * association's MTU is built from. Fragmentation then happens at
-     * SCTP_MTU - 28 rather than 1280 - 28, so every full packet carries 80
-     * more bytes -- worth about 6% of the wire on a link where the packet
-     * rate, not the byte rate, is what saturates. */
+    /* Set the path MTU on the endpoint, before there is an association, with
+     * path MTU discovery off. sctp_init_asoc copies it into the association's
+     * default_mtu, and the peer address added at connect starts at SCTP_MTU
+     * plus the SCTP header (sctp_add_remote_addr), so the association's
+     * smallest_mtu is SCTP_MTU from the first packet. createSctpSession
+     * also sets it after connect, as upstream does; with this in place that
+     * call is redundant, and kept as upstream has it. */
     {
         struct sctp_paddrparams mtuParams;
         MEMSET(&mtuParams, 0x00, SIZEOF(mtuParams));
@@ -223,16 +210,9 @@ STATUS configureSctpSocket(struct socket* socket)
             STATUS_SCTP_SESSION_SETUP_FAILED);
     }
 
-    /* usrsctp defaults this to SB_MAX, 256 KB, which is a desktop number. At
-     * the rate this link carries that is most of a second of data buffered
-     * ahead of the wire, and for live video buffered means stale.
-     *
-     * 64 KB is about a fifth of a second. Two floors it has to clear: a
-     * message larger than the buffer is refused outright with EMSGSIZE rather
-     * than queued (sctp_output.c, "It will NEVER fit"), and the buffer must
-     * exceed the bandwidth-delay product or it caps throughput instead of just
-     * latency -- roughly 33 KB on a 200 ms path at this rate. 64 KB clears
-     * both with room. */
+    /* usrsctp defaults this to SB_MAX, 256 KB, which is a desktop number: at
+     * this link's rate that is most of a second of video queued ahead of the
+     * wire. See SCTP_SESSION_SNDBUF_BYTES. */
     {
         INT32 sndBuf = SCTP_SESSION_SNDBUF_BYTES;
         if (usrsctp_setsockopt(socket, SOL_SOCKET, SO_SNDBUF, &sndBuf, SIZEOF(sndBuf)) != 0) {
@@ -343,9 +323,6 @@ STATUS createSctpSession(PSctpSessionCallbacks pSctpSessionCallbacks, PSctpSessi
 
     ATOMIC_STORE(&pSctpSession->shutdownStatus, SCTP_SESSION_ACTIVE);
     pSctpSession->sctpSessionCallbacks = *pSctpSessionCallbacks;
-    /* What createSctpSocket configured, for the send-buffer warning. */
-    pSctpSession->sndBufBytes = SCTP_SESSION_SNDBUF_BYTES;
-    pSctpSession->createdUs = esp_timer_get_time();
 
     CHK_STATUS(initSctpAddrConn(pSctpSession, &localConn));
     CHK_STATUS(initSctpAddrConn(pSctpSession, &remoteConn));
@@ -425,47 +402,29 @@ CleanUp:
     return retStatus;
 }
 
-/* What the association looks like from here, for a caller trying to work
- * out why a send is failing.
- *
- *   rwnd == 0        the peer is not draining -- its receive window is
- *                    shut, so this is the receiver applying backpressure
- *                    and not a broken link.
- *   rwnd > 0 but
- *   unacked high     data is going out and not being acknowledged, which
- *                    is the network or ICE.
- *
- * Without this the two are indistinguishable: both surface as sends that
- * fail after the buffer-wait timeout, with nothing to say which.
- */
-/* srtt, cwnd and the path MTU come from the primary path, which is already in
- * the struct being fetched for rwnd -- they were simply being discarded.
- *
- * They are what says which limit is actually binding when a send fails. The
- * send buffer caps bytes in flight, so on a path where it is the constraint
- * throughput is buffer over srtt and nothing else: at 48 KB, 165 ms of round
- * trip is about 290 KB/s and 240 ms is about 200 KB/s. Without srtt that
- * ceiling can only be worked backwards from the frame rate, where it reads as
- * the camera or the encoder misbehaving rather than the transport being sized
- * for a different path than the one in use.
- *
- * cwnd beside it separates the two cases that want opposite fixes: cwnd
- * sitting at the buffer limit is a buffer too small for this srtt, and cwnd
- * well below it is congestion, where a bigger buffer only adds queue. */
-STATUS sctpSessionGetStats(PSctpSession pSctpSession, PUINT32 pRwnd, PUINT32 pUnacked,
-                           PUINT32 pSrttMs, PUINT32 pCwnd, PUINT32 pMtu)
+/* The association's SCTP_STATUS: the peer's receive window, unacknowledged
+ * chunks, and the primary path's srtt, cwnd and MTU. rwnd at zero means the
+ * peer is not draining; rwnd open with unacked high means data is not getting
+ * through. cwnd pinned at the send buffer means the buffer is the ceiling,
+ * and throughput is then buffer over srtt. */
+static STATUS sctpSessionGetStatus(PSctpSession pSctpSession, PUINT32 pRwnd, PUINT32 pUnacked,
+                                   PUINT32 pSrttMs, PUINT32 pCwnd, PUINT32 pMtu)
 {
     STATUS retStatus = STATUS_SUCCESS;
     struct sctp_status status;
     socklen_t len = SIZEOF(status);
 
-    CHK(pSctpSession != NULL && pRwnd != NULL && pUnacked != NULL, STATUS_NULL_ARG);
+    CHK(pSctpSession != NULL, STATUS_NULL_ARG);
     MEMSET(&status, 0, SIZEOF(status));
     CHK(usrsctp_getsockopt(pSctpSession->socket, IPPROTO_SCTP, SCTP_STATUS, &status, &len) == 0,
         STATUS_INTERNAL_ERROR);
 
-    *pRwnd = status.sstat_rwnd;
-    *pUnacked = status.sstat_unackdata;
+    if (pRwnd != NULL) {
+        *pRwnd = status.sstat_rwnd;
+    }
+    if (pUnacked != NULL) {
+        *pUnacked = status.sstat_unackdata;
+    }
     if (pSrttMs != NULL) {
         *pSrttMs = status.sstat_primary.spinfo_srtt;
     }
@@ -508,7 +467,6 @@ STATUS sctpSessionGetLink(PSctpSession pSctpSession, PUINT32 pBuffered, PUINT32 
 {
     STATUS retStatus = STATUS_SUCCESS;
     struct sctp_sockstat ss;
-    struct sctp_status status;
     socklen_t len;
 
     CHK(pSctpSession != NULL && pBuffered != NULL && pSndBuf != NULL && pRwnd != NULL &&
@@ -518,14 +476,10 @@ STATUS sctpSessionGetLink(PSctpSession pSctpSession, PUINT32 pBuffered, PUINT32 
     len = SIZEOF(ss);
     CHK(usrsctp_getsockopt(pSctpSession->socket, IPPROTO_SCTP, SCTP_GET_SNDBUF_USE, &ss, &len) == 0,
         STATUS_INTERNAL_ERROR);
-    MEMSET(&status, 0, SIZEOF(status));
-    len = SIZEOF(status);
-    CHK(usrsctp_getsockopt(pSctpSession->socket, IPPROTO_SCTP, SCTP_STATUS, &status, &len) == 0,
-        STATUS_INTERNAL_ERROR);
+    CHK_STATUS(sctpSessionGetStatus(pSctpSession, pRwnd, NULL, NULL, NULL, NULL));
 
     *pBuffered = ss.ss_total_sndbuf;
-    *pSndBuf = pSctpSession->sndBufBytes;
-    *pRwnd = status.sstat_rwnd;
+    *pSndBuf = SCTP_SESSION_SNDBUF_BYTES;
     *pQuietMs = (UINT32) ((esp_timer_get_time() - pSctpSession->lastInboundUs) / 1000);
     if (pAckWaitMs != NULL) {
         *pAckWaitMs = sctpAckWaitMs(pSctpSession);
@@ -536,184 +490,38 @@ CleanUp:
     return retStatus;
 }
 
-/* Resize the send buffer on a live association.
- *
- * This is the throttle, and its right value depends on message size and on the
- * link -- so being able to sweep it in one run beats a rebuild per value. */
-STATUS sctpSessionSetSendBuffer(PSctpSession pSctpSession, INT32 bytes)
-{
-    STATUS retStatus = STATUS_SUCCESS;
-    CHK(pSctpSession != NULL && bytes > 0, STATUS_NULL_ARG);
-    CHK(usrsctp_setsockopt(pSctpSession->socket, SOL_SOCKET, SO_SNDBUF, &bytes, SIZEOF(bytes)) == 0,
-        STATUS_INTERNAL_ERROR);
-    pSctpSession->sndBufBytes = (UINT32) bytes;
-CleanUp:
-    return retStatus;
-}
-
-/* Say what the transport is doing, on a timer rather than only on failure.
- *
- * Every other number in this file is printed from inside the send-failure
- * warning, so the whole record was sampled at moments of failure with nothing
- * to compare against. That is why a link which spends minutes at a low frame
- * rate and then recovers could not be characterized: nobody had seen the
- * healthy half.
- *
- * It reports and decides nothing. An earlier version of this also sized the
- * send buffer from what it read here, which failed three ways and is written
- * up in the header. The numbers were always the useful part.
- *
- * `queue` is srtt above the smallest srtt seen recently, which is the standing
- * queue. Read it as movement, not as an absolute: the baseline is only honest
- * while nothing is queued, and on a saturated link it drifts upward. */
+/* Transport health on a timer rather than only on failure, so a slow
+ * stretch can be compared against a healthy one. Debug level, and compiled
+ * out unless the build keeps debug logging (CONFIG_LOG_MAXIMUM_LEVEL 4 or
+ * more). Not LOG_LOCAL_LEVEL >= ESP_LOG_DEBUG: ESP_LOG_DEBUG is an enum, which
+ * the preprocessor reads as 0, so that test was always true. */
 static VOID sctpSessionReportHealth(PSctpSession pSctpSession)
 {
+#if CONFIG_LOG_MAXIMUM_LEVEL >= 4
     INT64 now;
-    UINT32 rwnd = 0, unacked = 0, srtt = 0, cwnd = 0, mtu = 0, baseMs, queueMs;
-
-    if (pSctpSession == NULL) {
-        return;
-    }
+    UINT32 rwnd = 0, unacked = 0, srtt = 0, cwnd = 0, mtu = 0, t3, chunks, fast;
 
     now = esp_timer_get_time();
-    if (now - pSctpSession->lastReportUs < SCTP_SNDBUF_REPORT_INTERVAL_US) {
+    if (now - pSctpSession->lastReportUs < SCTP_HEALTH_REPORT_INTERVAL_US) {
         return;
     }
     pSctpSession->lastReportUs = now;
 
-    if (STATUS_FAILED(sctpSessionGetStats(pSctpSession, &rwnd, &unacked, &srtt, &cwnd, &mtu)) || srtt == 0) {
+    if (STATUS_FAILED(sctpSessionGetStatus(pSctpSession, &rwnd, &unacked, &srtt, &cwnd, &mtu)) || srtt == 0) {
         return;
     }
 
-    if (pSctpSession->srttMinCurMs == 0 || srtt < pSctpSession->srttMinCurMs) {
-        pSctpSession->srttMinCurMs = srtt;
-    }
-    if (now - pSctpSession->srttWindowStartUs > SCTP_SRTT_MIN_WINDOW_US) {
-        pSctpSession->srttMinPrevMs = pSctpSession->srttMinCurMs;
-        pSctpSession->srttMinCurMs = srtt;
-        pSctpSession->srttWindowStartUs = now;
-    }
-    baseMs = (pSctpSession->srttMinPrevMs != 0 && pSctpSession->srttMinPrevMs < pSctpSession->srttMinCurMs)
-        ? pSctpSession->srttMinPrevMs
-        : pSctpSession->srttMinCurMs;
-    queueMs = (srtt > baseMs) ? (srtt - baseMs) : 0;
-
-    UINT32 t3, chunks, fast;
     sctpRetransCounts(&t3, &chunks, &fast);
-    ESP_LOGD("sctp", "health: srtt %u ms (base %u, queue %u), cwnd %u, buf %u,"
-             " inflight %u, rwnd %u, ack wait %u ms | retrans: %u T3, %u chunks, %u fast",
-             (unsigned) srtt, (unsigned) baseMs, (unsigned) queueMs,
-             (unsigned) cwnd, (unsigned) pSctpSession->sndBufBytes,
+    ESP_LOGD("sctp", "health: srtt %u ms, cwnd %u, buf %u, inflight %u, rwnd %u, ack wait %u ms"
+             " | retrans: %u T3, %u chunks, %u fast",
+             (unsigned) srtt, (unsigned) cwnd, (unsigned) SCTP_SESSION_SNDBUF_BYTES,
              (unsigned) (unacked * (mtu != 0 ? mtu : SCTP_MTU)), (unsigned) rwnd,
              (unsigned) sctpAckWaitMs(pSctpSession), (unsigned) t3, (unsigned) chunks,
              (unsigned) fast);
-}
-
-#ifdef SCTP_TCB_LOCK_TIMING
-#include <pthread.h>
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-
-/* Association-lock contention, split by who waited.
- *
- * Every data channel shares one association and therefore one mutex, so a
- * sender inside usrsctp_sendv and a receiver processing a SACK block each
- * other. Waiting costs no CPU, so per-task accounting cannot see it, and it is
- * indistinguishable from work in a wall-clock bracket. Measured here: only a
- * genuine wait is timed, an uncontended acquisition costs one trylock. */
-static struct {
-    /* Only touched while the mutex is held, so these need no atomics: the
-     * lock being measured is what serializes them. An earlier version also
-     * counted every acquisition, incremented before the lock and therefore
-     * racing -- it read 278/s while the contended counts summed to 421/s,
-     * which is impossible. Anything counted outside the lock needs an atomic
-     * or it is fiction. */
-    UINT64 waitUsRx, waitUsTx;
-    UINT32 hitsRx, hitsTx, worstUs;
-    /* How long the association is actually owned, as opposed to waited for.
-       Wait time says it is contended; hold time says by what. If the whole of
-       a DTLS encryption and socket write happens inside, the held total lands
-       near the packet rate times the measured 1.9 ms per outbound packet --
-       and if it does not, the contention is coming from somewhere else and
-       moving the encryption out would buy nothing. */
-    UINT64 heldUs;
-    UINT32 holds, worstHeldUs;
-    int64_t window;
-} gLockStats;
-
-/* Set while the lock is held, read when it is released. One holder at a time
-   is the whole point of a mutex, so a single slot is sufficient and needs no
-   atomic. */
-static int64_t gLockHeldSince;
-
-VOID sctpTcbLockTimed(pthread_mutex_t *pMutex)
-{
-    if (pthread_mutex_trylock(pMutex) == 0) {
-        /* Uncontended, and the common case -- but it still has to stamp the
-           hold, or every acquisition that did not have to wait would be
-           invisible to the hold accounting and the total would be a small
-           fraction of the truth. */
-        gLockHeldSince = esp_timer_get_time();
-        return;
-    }
-
-    int64_t t0 = esp_timer_get_time();
-    (VOID) pthread_mutex_lock(pMutex);
-    UINT32 waited = (UINT32) (esp_timer_get_time() - t0);
-
-    /* connListener is the inbound thread; anything else asking for this lock
-     * while it is held is, in this workload, the sender. */
-    const char *name = pcTaskGetName(NULL);
-    if (name != NULL && name[0] == 'c' && name[1] == 'o' && name[2] == 'n' && name[3] == 'n') {
-        gLockStats.waitUsRx += waited;
-        gLockStats.hitsRx++;
-    } else {
-        gLockStats.waitUsTx += waited;
-        gLockStats.hitsTx++;
-    }
-    if (waited > gLockStats.worstUs) {
-        gLockStats.worstUs = waited;
-    }
-    gLockHeldSince = esp_timer_get_time();
-}
-
-VOID sctpTcbUnlockTimed(pthread_mutex_t *pMutex)
-{
-    if (gLockHeldSince != 0) {
-        UINT32 held = (UINT32) (esp_timer_get_time() - gLockHeldSince);
-        gLockHeldSince = 0;
-        gLockStats.heldUs += held;
-        gLockStats.holds++;
-        if (held > gLockStats.worstHeldUs) {
-            gLockStats.worstHeldUs = held;
-        }
-    }
-    (VOID) pthread_mutex_unlock(pMutex);
-}
-
-static VOID sctpReportLockStats(VOID)
-{
-    int64_t now = esp_timer_get_time();
-    if (gLockStats.window == 0) {
-        gLockStats.window = now;
-        return;
-    }
-    if (now - gLockStats.window < 5000000) {
-        return;
-    }
-    double secs = (now - gLockStats.window) / 1e6;
-    ESP_LOGW("sctp", "assoc lock: contended rx %u (%.1f ms/s), tx %u (%.1f ms/s), worst %u us"
-                     " | held %u times, %.1f ms/s, %.2f ms each, worst %u us",
-             (unsigned) gLockStats.hitsRx, gLockStats.waitUsRx / 1000.0 / secs,
-             (unsigned) gLockStats.hitsTx, gLockStats.waitUsTx / 1000.0 / secs,
-             (unsigned) gLockStats.worstUs,
-             (unsigned) gLockStats.holds, gLockStats.heldUs / 1000.0 / secs,
-             gLockStats.holds ? gLockStats.heldUs / 1000.0 / gLockStats.holds : 0.0,
-             (unsigned) gLockStats.worstHeldUs);
-    MEMSET(&gLockStats, 0x00, SIZEOF(gLockStats));
-    gLockStats.window = now;
-}
+#else
+    UNUSED_PARAM(pSctpSession);
 #endif
+}
 
 STATUS sctpSessionWriteMessage(PSctpSession pSctpSession, UINT32 streamId, BOOL isBinary, PBYTE pMessage, UINT32 pMessageLen,
                                PRtcDataChannelInit pRtcDataChannelInit)
@@ -754,76 +562,7 @@ STATUS sctpSessionWriteMessage(PSctpSession pSctpSession, UINT32 streamId, BOOL 
 
     putInt32((PINT32) &spa.sendv_sndinfo.snd_ppid, isBinary ? SCTP_PPID_BINARY : SCTP_PPID_STRING);
 
-    /* Report each channel's delivery settings the first time it is written,
-     * so two channels opened with different reliability can be seen actually
-     * sending differently. One line per data channel, not per application
-     * stream multiplexed inside it. Cheap: a bitmask over the low ids. */
-    {
-        static UINT32 loggedStreams;
-        if (streamId < 32 && (loggedStreams & (1u << streamId)) == 0) {
-            loggedStreams |= (1u << streamId);
-            KVS_INSTR_LOGW("sctp", "channel on sctp stream %u: %s%s", (unsigned) streamId,
-                     (spa.sendv_sndinfo.snd_flags & SCTP_UNORDERED) ? "unordered" : "ordered",
-                     (spa.sendv_flags & SCTP_SEND_PRINFO_VALID)
-                         ? ((spa.sendv_prinfo.pr_policy == SCTP_PR_SCTP_TTL) ? ", lifetime-limited" : ", retransmit-limited")
-                         : ", reliable");
-        }
-    }
-
-    /* What partial reliability actually abandoned, sampled while traffic is
-     * flowing. Read once at connection time this is always zero, which says
-     * nothing -- the queue has not formed yet. */
-#ifdef SCTP_TCB_LOCK_TIMING
-    sctpReportLockStats();
-#endif
-#if KVS_INSTR
-    {
-        static int64_t prWindow;
-        int64_t prNow = GETTIME() / HUNDREDS_OF_NANOS_IN_A_MILLISECOND;
-        if (prWindow == 0) {
-            prWindow = prNow;
-        } else if (prNow - prWindow > 5000) {
-            struct sctp_prstatus pr;
-            socklen_t prlen = SIZEOF(pr);
-            MEMSET(&pr, 0, SIZEOF(pr));
-            pr.sprstat_sid = (UINT16) streamId;
-            pr.sprstat_policy = SCTP_PR_SCTP_TTL;
-            if (usrsctp_getsockopt(pSctpSession->socket, IPPROTO_SCTP, SCTP_PR_ASSOC_STATUS, &pr, &prlen) == 0) {
-                KVS_INSTR_LOGW("sctp", "stream %u pr-sctp abandoned: %llu unsent, %llu sent",
-                         (unsigned) streamId,
-                         (unsigned long long) pr.sprstat_abandoned_unsent,
-                         (unsigned long long) pr.sprstat_abandoned_sent);
-            } else {
-                KVS_INSTR_LOGW("sctp", "stream %u pr-sctp status unavailable (errno %d)",
-                         (unsigned) streamId, errno);
-            }
-
-            /* Whether the association is still making forward progress, which
-             * the browser's own counters cannot settle. unackdata climbing
-             * while the wire stays busy means we are retransmitting into a
-             * peer that stopped acknowledging; a peer rwnd of zero means it
-             * is receiving but not draining. */
-            {
-                struct sctp_status st;
-                socklen_t stlen = SIZEOF(st);
-                MEMSET(&st, 0, SIZEOF(st));
-                if (usrsctp_getsockopt(pSctpSession->socket, IPPROTO_SCTP, SCTP_STATUS, &st, &stlen) == 0) {
-                    /* spinfo_mtu is the proof that the MTU option applied.
-                     * 1280 means it did not and messages fragment at 1252. */
-                    KVS_INSTR_LOGW("sctp", "assoc: state %d, rwnd %u, unacked %u chunks, pending %u, cwnd %u, srtt %u ms, mtu %u",
-                             (int) st.sstat_state, (unsigned) st.sstat_rwnd,
-                             (unsigned) st.sstat_unackdata, (unsigned) st.sstat_penddata,
-                             (unsigned) st.sstat_primary.spinfo_cwnd,
-                             (unsigned) st.sstat_primary.spinfo_srtt,
-                             (unsigned) st.sstat_primary.spinfo_mtu);
-                } else {
-                    KVS_INSTR_LOGW("sctp", "assoc status unavailable (errno %d)", errno);
-                }
-            }
-            prWindow = prNow;
-        }
-    }
-#endif
+    sctpSessionReportHealth(pSctpSession);
 
     /* The socket is non-blocking, so a full send buffer comes back as
      * EWOULDBLOCK rather than as a wait. Returning an error there gives the
@@ -835,8 +574,6 @@ STATUS sctpSessionWriteMessage(PSctpSession pSctpSession, UINT32 streamId, BOOL 
      * Wait for space instead, bounded so a dead association cannot park the
      * caller forever. This is the equivalent of gating on bufferedAmount,
      * which is what the browser-side APIs expose and this one does not. */
-    sctpSessionReportHealth(pSctpSession);
-
     {
         INT32 sent;
         UINT32 waitedMs = 0;
@@ -864,7 +601,7 @@ STATUS sctpSessionWriteMessage(PSctpSession pSctpSession, UINT32 streamId, BOOL 
             waitedMs = (UINT32) ((esp_timer_get_time() - startUs) / 1000);
             if (waitedMs >= maxWaitMs) {
                 UINT32 rwnd = 0, unacked = 0, srtt = 0, cwnd = 0, mtu = 0;
-                sctpSessionGetStats(pSctpSession, &rwnd, &unacked, &srtt, &cwnd, &mtu);
+                sctpSessionGetStatus(pSctpSession, &rwnd, &unacked, &srtt, &cwnd, &mtu);
                 /* ESP_LOGW, not DLOGW: the KVS logger's level is set from
                  * app_webrtc's config and swallows this exactly when it
                  * matters most.
@@ -879,7 +616,7 @@ STATUS sctpSessionWriteMessage(PSctpSession pSctpSession, UINT32 streamId, BOOL 
                          " (buf %u, peer rwnd %u, unacked %u chunks, srtt %u ms, cwnd %u,"
                          " mtu %u, last inbound %lld ms ago, ack wait %u ms)",
                          (unsigned) waitedMs, (unsigned) pMessageLen,
-                         (unsigned) pSctpSession->sndBufBytes,
+                         (unsigned) SCTP_SESSION_SNDBUF_BYTES,
                          (unsigned) rwnd, (unsigned) unacked,
                          (unsigned) srtt, (unsigned) cwnd, (unsigned) mtu,
                          (long long) quietMs, (unsigned) sctpAckWaitMs(pSctpSession));
@@ -1000,22 +737,6 @@ INT32 onSctpOutboundPacket(PVOID addr, PVOID data, ULONG length, UINT8 tos, UINT
     }
 
     sctpTrackOutbound(pSctpSession, (const BYTE*) data, (UINT32) length);
-
-#if CONFIG_BITBANG_TEST_WEDGE_AFTER_S > 0
-    /* Test only (BitBang > Diagnostics): once the session is old enough,
-     * large packets vanish and small ones still go, which is what the
-     * 2026-11-15 stall looked like from here. usrsctp is told they went. */
-    if (length > SCTP_TEST_WEDGE_BYTES &&
-        esp_timer_get_time() - pSctpSession->createdUs > (INT64) CONFIG_BITBANG_TEST_WEDGE_AFTER_S * 1000000) {
-        static INT64 saidFor;
-        if (saidFor != pSctpSession->createdUs) {
-            saidFor = pSctpSession->createdUs;
-            ESP_LOGW("sctp", "TEST: dropping outbound packets over %u bytes from now on",
-                     (unsigned) SCTP_TEST_WEDGE_BYTES);
-        }
-        return 0;
-    }
-#endif
 
     pSctpSession->sctpSessionCallbacks.outboundPacketFunc(pSctpSession->sctpSessionCallbacks.customData, data, length);
 

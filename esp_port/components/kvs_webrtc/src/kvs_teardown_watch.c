@@ -1,5 +1,6 @@
 #include "kvs_teardown_watch.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_log.h"
@@ -15,17 +16,27 @@ static const char *TAG = "kvs_teardown";
 #define STUCK_AFTER_US  (3 * 1000000LL)
 #define WATCH_PERIOD_US (5 * 1000000LL)
 
+/* Stages remembered per teardown, for the trail printed when one sticks. A
+ * normal teardown passes about thirty; past that the oldest are dropped. */
+#define TRAIL_LEN 32
+
+typedef struct {
+    const char *stage;
+    uint32_t at_ms;     /* since begin */
+} trail_entry_t;
+
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static esp_timer_handle_t s_timer;
 static char s_peer[48];
-static const char *s_stage;
 static int64_t s_begin_us;
 static int64_t s_stage_us;
 static bool s_active;
 static TaskHandle_t s_task;
-/* Whether the task list has already been dumped for the current stage. Reset
- * on every stage change, so a teardown that sticks twice reports twice. */
-static bool s_dumped;
+static trail_entry_t s_trail[TRAIL_LEN];
+static uint32_t s_trail_count;      /* total recorded; the last TRAIL_LEN are kept */
+/* Whether the current stage has already been reported stuck. Reset on every
+ * stage change, so a teardown that sticks twice reports twice. */
+static bool s_reported;
 
 static const char *task_state_name(TaskHandle_t task)
 {
@@ -43,26 +54,40 @@ static const char *task_state_name(TaskHandle_t task)
     }
 }
 
+/* Called with s_mux held. */
+static void record_locked(const char *stage, int64_t now)
+{
+    trail_entry_t *e = &s_trail[s_trail_count % TRAIL_LEN];
+    e->stage = stage != NULL ? stage : "?";
+    e->at_ms = (uint32_t) ((now - s_begin_us) / 1000);
+    s_trail_count++;
+    s_stage_us = now;
+    s_reported = false;
+}
+
 static void watch_cb(void *arg)
 {
     char peer[sizeof(s_peer)];
-    const char *stage;
+    trail_entry_t trail[TRAIL_LEN];
+    uint32_t count;
     int64_t stage_us, begin_us;
     TaskHandle_t task;
-    bool active;
+    bool active, reported;
 
     (void) arg;
 
     portENTER_CRITICAL(&s_mux);
     active = s_active;
-    stage = s_stage;
     stage_us = s_stage_us;
     begin_us = s_begin_us;
     task = s_task;
+    reported = s_reported;
+    count = s_trail_count;
+    memcpy(trail, s_trail, sizeof(trail));
     memcpy(peer, s_peer, sizeof(peer));
     portEXIT_CRITICAL(&s_mux);
 
-    if (!active) {
+    if (!active || count == 0) {
         return;
     }
 
@@ -71,22 +96,41 @@ static void watch_cb(void *arg)
         return;
     }
 
+    const char *stage = trail[(count - 1) % TRAIL_LEN].stage;
+
     /* "blocked" here means waiting on a mutex, queue or socket rather than
      * spinning, which narrows the search to whoever holds the other side. */
     ESP_LOGW(TAG, "%s: stuck in '%s' for %lld ms (%lld ms into teardown, task %s)",
-             peer, stage ? stage : "?", (now - stage_us) / 1000,
-             (now - begin_us) / 1000, task_state_name(task));
+             peer, stage, (now - stage_us) / 1000, (now - begin_us) / 1000,
+             task_state_name(task));
 
-    /* Once per stuck stage, not once per tick. The stage says which lock is
-     * being waited on; this says what every other task was doing at the
-     * moment it was still being held, which is the half that was missing. A
-     * list this short makes the one task sitting somewhere it should not be
-     * fairly obvious. Repeating it every 5 s would bury that in its own
-     * output. */
-    if (!s_dumped) {
-        s_dumped = true;
-        kvs_teardown_watch_dump_tasks(peer);
+    /* Once per stuck stage, not once per tick. The trail says which steps
+     * completed before this one and how long each took; the task list says
+     * what every other task was doing while the stage was held up. */
+    if (reported) {
+        return;
     }
+    /* Mark it only if the stage is still the one just found stuck. Had the
+     * teardown moved on since the snapshot, marking would hide the next stage
+     * should that one stick too. */
+    bool still = false;
+    portENTER_CRITICAL(&s_mux);
+    if (s_trail_count == count) {
+        s_reported = true;
+        still = true;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (!still) {
+        return;
+    }
+
+    uint32_t first = count > TRAIL_LEN ? count - TRAIL_LEN : 0;
+    ESP_LOGW(TAG, "%s: trail (ms since begin)", peer);
+    for (uint32_t i = first; i < count; i++) {
+        const trail_entry_t *e = &trail[i % TRAIL_LEN];
+        ESP_LOGW(TAG, "  %6u  %s", (unsigned) e->at_ms, e->stage);
+    }
+    kvs_teardown_watch_dump_tasks(peer);
 }
 
 void kvs_teardown_watch_begin(const char *peer)
@@ -106,12 +150,11 @@ void kvs_teardown_watch_begin(const char *peer)
 
     portENTER_CRITICAL(&s_mux);
     strlcpy(s_peer, peer != NULL ? peer : "?", sizeof(s_peer));
-    s_stage = "begin";
     s_begin_us = now;
-    s_stage_us = now;
     s_active = true;
-    s_dumped = false;
     s_task = xTaskGetCurrentTaskHandle();
+    s_trail_count = 0;
+    record_locked("begin", now);
     portEXIT_CRITICAL(&s_mux);
 
     /* Already running is the normal case after the first teardown. */
@@ -129,8 +172,7 @@ void kvs_teardown_watch_begin(const char *peer)
  * running for seconds stands out in a list this short.
  *
  * Needs the trace facility, which is a menuconfig option. Without it this
- * says so rather than silently printing nothing, because a diagnostic that
- * quietly does not run is worse than one that is absent. */
+ * says so rather than silently printing nothing. */
 void kvs_teardown_watch_dump_tasks(const char *why)
 {
 #if (configUSE_TRACE_FACILITY == 1)
@@ -160,51 +202,26 @@ void kvs_teardown_watch_dump_tasks(const char *why)
 void kvs_teardown_watch_stage(const char *stage)
 {
     int64_t now = esp_timer_get_time();
-    char peer[sizeof(s_peer)];
-    const char *prev;
-    int64_t prev_us;
-    bool active;
 
     portENTER_CRITICAL(&s_mux);
-    active = s_active;
-    prev = s_stage;
-    prev_us = s_stage_us;
-    memcpy(peer, s_peer, sizeof(peer));
-    if (active) {
-        s_stage = stage;
-        s_stage_us = now;
-        s_dumped = false;
+    if (s_active) {
+        record_locked(stage, now);
     }
     portEXIT_CRITICAL(&s_mux);
-
-    if (!active) {
-        return;
-    }
-
-    /* The whole trail is printed, not just the slow steps. The stage that
-     * hangs never prints at all -- it is the one the timer names -- so the
-     * trail is what says which steps completed before it. */
-    ESP_LOGW(TAG, "%s: %s (previous stage '%s' took %lld ms)",
-             peer, stage != NULL ? stage : "?", prev != NULL ? prev : "?",
-             (now - prev_us) / 1000);
 }
 
 void kvs_teardown_watch_end(void)
 {
     int64_t now = esp_timer_get_time();
     char peer[sizeof(s_peer)];
-    const char *prev;
-    int64_t prev_us, begin_us;
+    int64_t begin_us;
     bool active;
 
     portENTER_CRITICAL(&s_mux);
     active = s_active;
-    prev = s_stage;
-    prev_us = s_stage_us;
     begin_us = s_begin_us;
     memcpy(peer, s_peer, sizeof(peer));
     s_active = false;
-    s_stage = NULL;
     s_task = NULL;
     portEXIT_CRITICAL(&s_mux);
 
@@ -216,7 +233,5 @@ void kvs_teardown_watch_end(void)
         esp_timer_stop(s_timer);
     }
 
-    ESP_LOGW(TAG, "%s: teardown complete in %lld ms (last stage '%s' took %lld ms)",
-             peer, (now - begin_us) / 1000, prev != NULL ? prev : "?",
-             (now - prev_us) / 1000);
+    ESP_LOGD(TAG, "%s: teardown complete in %lld ms", peer, (now - begin_us) / 1000);
 }

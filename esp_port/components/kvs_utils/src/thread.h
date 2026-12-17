@@ -35,7 +35,8 @@ extern getTName globalGetThreadName;
 //
 extern createThreadExExt globalCreateThreadExExt;
 extern createThreadExPri globalCreateThreadExPri;
-extern createThreadExPri globalCreateThreadExPriPsram;
+/* Stack in PSRAM, for threads whose work can afford external RAM. */
+STATUS defaultCreateThreadPriExt(PTID, PCHAR, UINT32, BOOL, startRoutine, UINT32, PVOID);
 extern exitThread globalExitThread;
 
 //
@@ -51,7 +52,7 @@ extern exitThread globalExitThread;
 #define THREAD_CREATE_EX     globalCreateThreadEx
 #define THREAD_CREATE_EX_EXT globalCreateThreadExExt
 #define THREAD_CREATE_EX_PRI globalCreateThreadExPri
-#define THREAD_CREATE_EX_PRI_PSRAM globalCreateThreadExPriPsram
+#define THREAD_CREATE_EX_PRI_PSRAM defaultCreateThreadPriExt
 #define THREAD_JOIN          globalJoinThread
 #define THREAD_SLEEP         globalThreadSleep
 #define THREAD_SLEEP_UNTIL   globalThreadSleepUntil

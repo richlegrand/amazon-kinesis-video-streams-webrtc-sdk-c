@@ -29,26 +29,9 @@ endif()
 # Add definitions needed by usrsctp
 add_definitions(-D__Userspace__)
 add_definitions(-DSCTP_PROCESS_LEVEL_LOCKS)
-# Time waits on the association mutex. Contention costs no CPU, so per-task
-# accounting cannot see it; this is the only way to know whether the sender and
-# the receiver are blocking each other. Implemented in the fork's Sctp.c.
-if(CONFIG_KVS_TRANSPORT_INSTRUMENTATION)
-    add_definitions(-DSCTP_TCB_LOCK_TIMING)
-endif()
 add_definitions(-DSCTP_SIMPLE_ALLOCATOR)
 add_definitions(-DHAVE_SYS_QUEUE_H)
 add_definitions(-DHAVE_STDATOMIC_H)
-# Off by default, with the rest of the instrumentation.
-#
-# SCTP_DEBUG does not print anything on its own -- every SCTPDBG site becomes a
-# load of sctp_debug_on and a branch, and there are hundreds of them through
-# packet processing. That is cheap per site and not free at 10.8 ms of usrsctp
-# time per inbound packet, which is what this port actually costs. Leaving it
-# on unconditionally meant every measurement of the transport was taken on a
-# debug build and then described as a property of the hardware.
-if(CONFIG_KVS_TRANSPORT_INSTRUMENTATION)
-    add_definitions(-DSCTP_DEBUG)
-endif()
 add_definitions(-DESP_PLATFORM)
 
 if(sctp_use_lwip)
@@ -105,12 +88,11 @@ add_compile_options(
     -Wno-error=pedantic
 )
 
-# usrsctp's own CMakeLists carries option(sctp_debug ... 1), so it defines
-# SCTP_DEBUG for its 24 sources whatever this file does. Set before the
-# subdirectory is added, because option() honors an already-set value. Without
-# this, turning the instrumentation off silenced two of the three places the
-# flag comes from and the build looked clean while remaining a debug build.
-set(sctp_debug ${CONFIG_KVS_TRANSPORT_INSTRUMENTATION} CACHE BOOL "" FORCE)
+# No SCTP_DEBUG. It prints nothing on its own, but turns every SCTPDBG site in
+# the packet path into a load and a branch. usrsctp's own CMakeLists defaults
+# option(sctp_debug) on, so it is forced off here, before the subdirectory is
+# added, since option() honors an already-set value.
+set(sctp_debug OFF CACHE BOOL "" FORCE)
 
 # Add usrsctp as a subdirectory
 add_subdirectory(${usrsctp_root_dir} ${CMAKE_CURRENT_BINARY_DIR}/usrsctp)

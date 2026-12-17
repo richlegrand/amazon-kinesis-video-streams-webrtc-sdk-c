@@ -1,8 +1,6 @@
 #define LOG_CLASS "DTLS_mbedtls"
-#include "kvs_instrumentation.h"
 #include "../Include_i.h"
 #include "esp_log.h"
-#include "esp_timer.h"
 
 /* The DTLS MTU, separate from DEFAULT_MTU_SIZE_BYTES because that one also
  * sizes RTP packetization and means something different.
@@ -42,10 +40,6 @@ static const int DTLS_CIPHERSUITES[] = {
 };
 
 /**  https://tools.ietf.org/html/rfc5764#section-4.1.2 */
-/* Counted in SocketConnection.c, reported here. See the comment there. */
-extern volatile UINT32 gSocketSendNoBufCount;
-extern volatile UINT32 gSocketSendNoBufUs;
-
 mbedtls_ssl_srtp_profile DTLS_SRTP_SUPPORTED_PROFILES[] = {
     MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80,
     MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_32,
@@ -175,57 +169,7 @@ INT32 dtlsSessionSendCallback(PVOID customData, const unsigned char* pBuf, ULONG
 
     CHK(pDtlsSession != NULL, STATUS_NULL_ARG);
 
-    /* This is the send, and it happens inside mbedtls_ssl_write -- so the
-     * ssl_write bracket around the caller covers encryption and this
-     * together. Time it separately: raw UDP to the same host costs about
-     * 210 us, and if this costs far more then the packet is not being held
-     * up by crypto at all. */
-    {
-        /* pBuf is mbedtls's own out_buf, so its address says which RAM the
-         * record was encrypted into. Internal SRAM is 0x3fc..., PSRAM is
-         * 0x3c... -- and PSRAM would explain a cost that does not respond to
-         * the cipher, the GHASH table, or the load. */
-#if KVS_INSTR
-        static BOOL reported;
-        if (!reported) {
-            reported = TRUE;
-            KVS_INSTR_LOGW("dtls", "record buffer at %p (%s RAM)", (void *) pBuf,
-                           ((uintptr_t) pBuf >> 24) == 0x3f ? "internal" : "external");
-        }
-#endif
-    }
-#if KVS_INSTR
-    {
-        /* Per session -- see the comment on these fields in Dtls.h. */
-        int64_t t0 = esp_timer_get_time();
-        pDtlsSession->dtlsSessionCallbacks.outboundPacketFn(pDtlsSession->dtlsSessionCallbacks.outBoundPacketFnCustomData, (PBYTE) pBuf, len);
-        int64_t now = esp_timer_get_time();
-        pDtlsSession->instrSumSend += now - t0;
-        pDtlsSession->instrSendPackets++;
-        if (pDtlsSession->instrSendWindowStart == 0) {
-            pDtlsSession->instrSendWindowStart = t0;
-        } else if (now - pDtlsSession->instrSendWindowStart > 5000000) {
-            /* The WiFi driver refusing for want of a TX buffer, reported here
-             * because it lands inside the send this line is timing -- and
-             * because a 50 ms sleep with no accounting is how it stayed
-             * invisible. See gSocketSendNoBufCount in SocketConnection.c. */
-            UINT32 noBufN = gSocketSendNoBufCount;
-            UINT32 noBufUs = gSocketSendNoBufUs;
-            KVS_INSTR_LOGW("dtls", "  of which outbound send: %.2f ms each over %u packets"
-                                   " | tx-nobuf %u stalls, %u ms total",
-                           pDtlsSession->instrSumSend / 1000.0 / pDtlsSession->instrSendPackets,
-                           (unsigned) pDtlsSession->instrSendPackets,
-                           (unsigned) noBufN, (unsigned) (noBufUs / 1000));
-            gSocketSendNoBufCount -= noBufN;
-            gSocketSendNoBufUs -= noBufUs;
-            pDtlsSession->instrSumSend = 0;
-            pDtlsSession->instrSendPackets = 0;
-            pDtlsSession->instrSendWindowStart = now;
-        }
-    }
-#else
     pDtlsSession->dtlsSessionCallbacks.outboundPacketFn(pDtlsSession->dtlsSessionCallbacks.outBoundPacketFnCustomData, (PBYTE) pBuf, len);
-#endif
 
 CleanUp:
     return STATUS_FAILED(retStatus) ? -retStatus : len;
@@ -313,16 +257,8 @@ STATUS dtlsTransmissionTimerCallback(UINT32 timerID, UINT64 currentTime, UINT64 
     switch (handshakeStatus) {
         case 0:
             // success.
-            /* What was negotiated, which nothing else records and which sets
-             * the per-packet encrypt cost. Neither end pins a suite -- KVS
-             * never calls mbedtls_ssl_conf_ciphersuites, so the browser's
-             * preference decides -- and on a chip without SOC_AES_SUPPORT_GCM
-             * a GCM suite means single-block AES plus software GHASH, while a
-             * CBC suite would use DMA-accelerated AES and hardware SHA. That
-             * difference is worth one line at handshake.
-             *
-             * ESP_LOGW, not DLOGI: the KVS logger's level comes from
-             * app_webrtc's config and swallows DLOGI entirely. */
+            /* What was negotiated from DTLS_CIPHERSUITES, which sets the
+             * per-packet encrypt cost. */
             ESP_LOGD("dtls", "negotiated %s", mbedtls_ssl_get_ciphersuite(&pDtlsSession->sslCtx));
             CHK_STATUS(dtlsSessionChangeState(pDtlsSession, RTC_DTLS_TRANSPORT_STATE_CONNECTED));
             CHK(FALSE, STATUS_TIMER_QUEUE_STOP_SCHEDULING);
@@ -558,21 +494,8 @@ STATUS dtlsSessionPutApplicationData(PDtlsSession pDtlsSession, PBYTE pData, INT
     CHK(pData != NULL, STATUS_NULL_ARG);
     CHK(!ATOMIC_LOAD_BOOL(&pDtlsSession->isShutdown), retStatus);
 
-    /* Where the time goes on the outbound path. Raw UDP to the same host
-     * costs about 210 us per 1100-byte datagram; this path costs about 5.9 ms,
-     * and nothing so far says which layer holds the difference. Three
-     * brackets split it: waiting for the lock, inside mbedtls_ssl_write
-     * (crypto plus the UDP send beneath it), and whatever is left over. */
-#if KVS_INSTR
-    int64_t dtlsWriteUs = 0;
-    int64_t t_enter = esp_timer_get_time();
-#endif
-
     MUTEX_LOCK(pDtlsSession->sslLock);
     locked = TRUE;
-#if KVS_INSTR
-    int64_t t_locked = esp_timer_get_time();
-#endif
 
     /* Splitting here is wrong for anything datagram-oriented: SCTP expects
      * one packet per record, and a peer receiving half of one discards it.
@@ -587,13 +510,7 @@ STATUS dtlsSessionPutApplicationData(PDtlsSession pDtlsSession, PBYTE pData, INT
     while (iterate && writtenBytes < dataLen) {
         // In Dtls, we need to make sure that the packet is smaller than the mtu or MBEDTLS_SSL_OUT_CONTENT_LEN constant
         writeLen = MIN(dataLen - writtenBytes, mbedtls_ssl_get_max_out_record_payload(&pDtlsSession->sslCtx));
-#if KVS_INSTR
-        int64_t t_w0 = esp_timer_get_time();
-#endif
         sslRet = mbedtls_ssl_write(&pDtlsSession->sslCtx, pData + writtenBytes, writeLen);
-#if KVS_INSTR
-        dtlsWriteUs += esp_timer_get_time() - t_w0;
-#endif
         if (sslRet > 0) {
             writtenBytes += sslRet;
         } else if (sslRet == MBEDTLS_ERR_SSL_WANT_READ || sslRet == MBEDTLS_ERR_SSL_WANT_WRITE) {
@@ -605,33 +522,6 @@ STATUS dtlsSessionPutApplicationData(PDtlsSession pDtlsSession, PBYTE pData, INT
             iterate = FALSE;
         }
     }
-
-#if KVS_INSTR
-    {
-        /* Accumulated and reported every few seconds; logging per packet would
-         * cost more than the thing being measured. Per session -- see the
-         * comment on these fields in Dtls.h. */
-        int64_t now = esp_timer_get_time();
-        pDtlsSession->instrSumLock += t_locked - t_enter;
-        pDtlsSession->instrSumWrite += dtlsWriteUs;
-        pDtlsSession->instrSumTotal += now - t_enter;
-        pDtlsSession->instrPackets++;
-        if (pDtlsSession->instrWindowStart == 0) {
-            pDtlsSession->instrWindowStart = t_enter;
-        } else if (now - pDtlsSession->instrWindowStart > 5000000) {
-            UINT32 n = pDtlsSession->instrPackets;
-            INT64 total = pDtlsSession->instrSumTotal;
-            INT64 lock = pDtlsSession->instrSumLock;
-            INT64 write = pDtlsSession->instrSumWrite;
-            KVS_INSTR_LOGW("dtls", "%u packets: %.2f ms each = %.2f lock + %.2f ssl_write + %.2f other",
-                           (unsigned) n, total / 1000.0 / n, lock / 1000.0 / n,
-                           write / 1000.0 / n, (total - lock - write) / 1000.0 / n);
-            pDtlsSession->instrSumLock = pDtlsSession->instrSumWrite = pDtlsSession->instrSumTotal = 0;
-            pDtlsSession->instrPackets = 0;
-            pDtlsSession->instrWindowStart = now;
-        }
-    }
-#endif
 
 CleanUp:
     if (locked) {

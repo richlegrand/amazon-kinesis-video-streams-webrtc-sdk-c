@@ -3,13 +3,6 @@
  */
 #define LOG_CLASS "ConnectionListener"
 #include "../Include_i.h"
-#include "esp_heap_caps.h"
-#include "esp_log.h"
-#include "kvs_instrumentation.h"
-#if KVS_INSTR
-/* esp_timer_get_time, used only by the instrumented timing below. */
-#include "esp_timer.h"
-#endif
 
 STATUS createConnectionListener(PConnectionListener* ppConnectionListener)
 {
@@ -241,54 +234,15 @@ STATUS connectionListenerStart(PConnectionListener pConnectionListener)
  * something to read, so a high priority costs nothing when idle. */
 #define CONN_LISTENER_THREAD_PRIORITY 10
 
-/* Where this thread's 32 KB stack comes from.
- *
- * Internal RAM is the scarce pool on this chip and it fragments. This stack is
- * the largest single allocation any connection asks for, and when it cannot be
- * satisfied the offer never goes out -- observed with 67 KB free and a largest
- * block of 31744, which is 1024 bytes short. A second session existing briefly
- * during a browser refresh is enough to cause it.
- *
- * Moving it was not obviously free -- inbound DTLS decrypt runs on this stack
- * and DTLS costs about 1.8 ms per packet -- so it was measured rather than
- * argued. Same link, same MTU, same scene:
- *
- *   PSRAM     internal free 105351 -> 104995, largest block 32768, ~258 KB/s
- *   internal  internal free 105367 ->  72239, largest block 31744,  265 KB/s
- *
- * 2.7% apart, against a window-to-window spread of 5% within either run, and
- * connectivity checks answered at identical latency in both. The memory
- * difference is not marginal in the same way: on internal RAM one session
- * alone leaves the largest block at 31744, which is precisely what the next
- * 32768 byte request failed on.
- *
- * Set to 0 to measure the internal-RAM side again. Either way the allocation
- * is not fatal: globalCreateThreadPriWithCaps falls back to PSRAM when
- * internal is refused. This flag decides where it starts. */
-#define CONN_LISTENER_STACK_IN_PSRAM 1
-
-#if CONN_LISTENER_STACK_IN_PSRAM
-#define CONN_LISTENER_THREAD_CREATE THREAD_CREATE_EX_PRI_PSRAM
-#else
-#define CONN_LISTENER_THREAD_CREATE THREAD_CREATE_EX_PRI
-#endif
-    {
-        /* Say where the stack came from, so a run can be attributed without
-         * trusting which binary was flashed. Internal drops by the stack size
-         * when it comes from there and barely moves when it does not. */
-#if KVS_INSTR
-        SIZE_T beforeInternal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-#endif
-        CHK_STATUS(CONN_LISTENER_THREAD_CREATE(&pConnectionListener->receiveDataRoutine, "connListener",
-                   CONN_LISTENER_THREAD_STACK_SIZE, TRUE, connectionListenerReceiveDataRoutine,
-                   CONN_LISTENER_THREAD_PRIORITY, (PVOID) pConnectionListener));
-        KVS_INSTR_LOGW("ice", "connListener stack: %s, %u KB; internal free %u -> %u, largest block %u",
-                 CONN_LISTENER_STACK_IN_PSRAM ? "PSRAM" : "internal",
-                 (unsigned) (CONN_LISTENER_THREAD_STACK_SIZE / 1024),
-                 (unsigned) beforeInternal,
-                 (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                 (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-    }
+/* The stack goes in PSRAM. Internal RAM is the scarce pool and it fragments,
+ * and this 32 KB stack is the largest single allocation a connection asks
+ * for: on internal RAM one session left the largest free block at 31744, and
+ * the next connection's request failed on it. Measured with the inbound DTLS
+ * decrypt running on this stack, PSRAM cost no throughput beyond run-to-run
+ * noise and no connectivity-check latency. */
+    CHK_STATUS(THREAD_CREATE_EX_PRI_PSRAM(&pConnectionListener->receiveDataRoutine, "connListener",
+               CONN_LISTENER_THREAD_STACK_SIZE, TRUE, connectionListenerReceiveDataRoutine,
+               CONN_LISTENER_THREAD_PRIORITY, (PVOID) pConnectionListener));
 #else
     CHK_STATUS(THREAD_CREATE(&pConnectionListener->receiveDataRoutine, connectionListenerReceiveDataRoutine, (PVOID) pConnectionListener));
 #endif
@@ -412,14 +366,8 @@ PVOID connectionListenerReceiveDataRoutine(PVOID arg)
                     if (canReadFd(localSocket, rfds, nfds)) {
                         iterate = TRUE;
                         while (iterate) {
-#if KVS_INSTR
-                            int64_t t_recv0 = esp_timer_get_time();
-#endif
                             readLen = recvfrom(localSocket, pConnectionListener->pBuffer, pConnectionListener->bufferLen, 0,
                                                (struct sockaddr*) &srcAddrBuff, &srcAddrBuffLen);
-#if KVS_INSTR
-                            int64_t t_recv1 = esp_timer_get_time();
-#endif
                             if (readLen < 0) {
                                 switch (getErrorCode()) {
                                     case EWOULDBLOCK:
@@ -441,10 +389,6 @@ PVOID connectionListenerReceiveDataRoutine(PVOID arg)
                                         * and get the decrypted data length. */
                                        STATUS_SUCCEEDED(socketConnectionReadData(pSocketConnection, pConnectionListener->pBuffer,
                                                                                  pConnectionListener->bufferLen, (PUINT32) &readLen))) {
-#if KVS_INSTR
-                                /* The decrypt happened inside the condition above. */
-                                int64_t t_decrypted = esp_timer_get_time();
-#endif
                                 if (pSocketConnection->protocol == KVS_SOCKET_PROTOCOL_UDP) {
                                     if (srcAddrBuff.ss_family == AF_INET) {
                                         srcAddr.family = KVS_IP_FAMILY_TYPE_IPV4;
@@ -470,37 +414,6 @@ PVOID connectionListenerReceiveDataRoutine(PVOID arg)
                                                                                pConnectionListener->pBuffer, (UINT32) readLen, pSrcAddr,
                                                                                NULL); // no dest information available right now.
                                 }
-#if KVS_INSTR
-                                /* Where the inbound millisecond and a half goes.
-                                 *
-                                 * connListener is 29% of all CPU while doing nothing but taking
-                                 * SACKs, at ~1.8 us per packet, and that cost does not move when
-                                 * cwnd changes by a factor of ten -- so it is not the SACK walking
-                                 * the retransmission queue. Three brackets split what is left: the
-                                 * socket read, the DTLS decrypt, and everything usrsctp does with
-                                 * the result. */
-                                {
-                                    static int64_t sumRecv, sumDecrypt, sumSctp, windowStart;
-                                    static UINT32 packets;
-                                    int64_t now = esp_timer_get_time();
-                                    sumRecv += t_recv1 - t_recv0;
-                                    sumDecrypt += t_decrypted - t_recv1;
-                                    sumSctp += now - t_decrypted;
-                                    packets++;
-                                    if (windowStart == 0) {
-                                        windowStart = t_recv0;
-                                    } else if (now - windowStart > 5000000) {
-                                        ESP_LOGD("ice", "inbound %u packets: %.2f ms each = %.2f recvfrom + %.2f decrypt + %.2f sctp",
-                                                 (unsigned) packets,
-                                                 (sumRecv + sumDecrypt + sumSctp) / 1000.0 / packets,
-                                                 sumRecv / 1000.0 / packets, sumDecrypt / 1000.0 / packets,
-                                                 sumSctp / 1000.0 / packets);
-                                        sumRecv = sumDecrypt = sumSctp = 0;
-                                        packets = 0;
-                                        windowStart = now;
-                                    }
-                                }
-#endif
                             }
 
                             // reset srcAddrBuffLen to actual size
