@@ -844,14 +844,7 @@ STATUS sctpSessionWriteMessage(PSctpSession pSctpSession, UINT32 streamId, BOOL 
         BOOL unordered = (pRtcDataChannelInit != NULL && !pRtcDataChannelInit->ordered);
         UINT32 maxWaitMs = unordered ? SCTP_SEND_BUFFER_MAX_WAIT_UNORDERED_MS
                                      : SCTP_SEND_BUFFER_MAX_WAIT_MS;
-        /* waitedMs adds up the sleeps it asked for, and each pass costs more
-         * than that -- the send attempt, and a task at its priority waiting to
-         * run again. Measured, "5000 ms" on the ordered channel was 17.5 s.
-         * A teardown now waits for a send that is stuck here (app_webrtc's
-         * inflight_drain), so the ordered limit is held to the clock and
-         * says what it means -- see SCTP_SEND_BUFFER_MAX_WAIT_MS for why it
-         * is 15 s. The unordered one keeps counting: it is video's, and its
-         * effective wait is what video has been tuned against. */
+        volatile ATOMIC_BOOL* pClosing = pSctpSession->sctpSessionCallbacks.pClosing;
         INT64 startUs = esp_timer_get_time();
         for (;;) {
             sent = usrsctp_sendv(pSctpSession->socket, pMessage, pMessageLen, NULL, 0, &spa,
@@ -862,9 +855,13 @@ STATUS sctpSessionWriteMessage(PSctpSession pSctpSession, UINT32 streamId, BOOL 
             if (errno != EWOULDBLOCK && errno != EAGAIN) {
                 break;
             }
-            if (!unordered) {
-                waitedMs = (UINT32) ((esp_timer_get_time() - startUs) / 1000);
+            /* A teardown is waiting on this send (app_webrtc's inflight_drain);
+             * a message for a closing session is not worth holding it up. */
+            if (pClosing != NULL && ATOMIC_LOAD_BOOL(pClosing)) {
+                DLOGD("sctp send abandoned: session closing");
+                break;
             }
+            waitedMs = (UINT32) ((esp_timer_get_time() - startUs) / 1000);
             if (waitedMs >= maxWaitMs) {
                 UINT32 rwnd = 0, unacked = 0, srtt = 0, cwnd = 0, mtu = 0;
                 sctpSessionGetStats(pSctpSession, &rwnd, &unacked, &srtt, &cwnd, &mtu);
@@ -890,7 +887,6 @@ STATUS sctpSessionWriteMessage(PSctpSession pSctpSession, UINT32 streamId, BOOL 
                 break;
             }
             THREAD_SLEEP(SCTP_SEND_BUFFER_RETRY_MS * HUNDREDS_OF_NANOS_IN_A_MILLISECOND);
-            waitedMs += SCTP_SEND_BUFFER_RETRY_MS;
         }
         if (waitedMs > 0 && sent > 0) {
             DLOGD("sctp send waited %u ms for buffer space", waitedMs);

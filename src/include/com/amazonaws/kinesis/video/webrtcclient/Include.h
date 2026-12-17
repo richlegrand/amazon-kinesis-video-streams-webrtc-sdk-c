@@ -1886,6 +1886,11 @@ PUBLIC_API STATUS restartIce(PRtcPeerConnection);
  */
 PUBLIC_API STATUS closePeerConnection(PRtcPeerConnection);
 
+/* Ends any send waiting for SCTP buffer space and makes later ones give up
+ * at the first full buffer. Safe from any thread while the peer connection
+ * is alive; call it before waiting for sends ahead of freePeerConnection. */
+PUBLIC_API STATUS peerConnectionBeginClose(PRtcPeerConnection);
+
 /**
  * @brief Dynamically update the ICE servers for an existing peer connection
  *

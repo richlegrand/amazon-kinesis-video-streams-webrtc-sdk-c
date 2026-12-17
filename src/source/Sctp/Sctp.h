@@ -133,14 +133,17 @@
  * out to all of them in turn -- a phone that stopped reading held a second
  * browser at one frame per five seconds for half a minute.
  *
- * The ordered limit is measured against the clock (sctpSessionWriteMessage).
- * It was 5000 counted as the sum of 2 ms sleeps, which took about 17 s in
- * practice -- and that was what kept a stall of a few seconds from costing
- * anything. Held to a real 5 s, a 4-5 s stall in which the browser
+ * Both are measured against the clock. 15 s on the ordered channel rides out
+ * a stall of a few seconds: held to 5 s, a 4-5 s stall in which the browser
  * acknowledged nothing dropped a 124-byte frame from the middle of an HTTP
- * reply (2026-10-10). 15 s is the honest version of what it was. */
+ * reply (2026-10-10). 875 ms on the unordered one is what video was tuned
+ * against: a nominal 250 ms counted in 2 ms sleeps, which ran about 3.5 times
+ * slower than the clock.
+ *
+ * Either wait also ends as soon as the session starts closing
+ * (SctpSessionCallbacks.pClosing), so a teardown never waits it out. */
 #define SCTP_SEND_BUFFER_MAX_WAIT_MS           15000
-#define SCTP_SEND_BUFFER_MAX_WAIT_UNORDERED_MS 250
+#define SCTP_SEND_BUFFER_MAX_WAIT_UNORDERED_MS 875
 
 #pragma once
 
@@ -246,6 +249,9 @@ typedef struct {
     SctpSessionOutboundPacketFunc outboundPacketFunc;
     SctpSessionDataChannelOpenFunc dataChannelOpenFunc;
     SctpSessionDataChannelMessageFunc dataChannelMessageFunc;
+    /* Not a callback: the owner's closing flag, which outlives this session.
+     * Once set, a send stops waiting for buffer space. May be NULL. */
+    volatile ATOMIC_BOOL* pClosing;
 } SctpSessionCallbacks, *PSctpSessionCallbacks;
 
 typedef struct {

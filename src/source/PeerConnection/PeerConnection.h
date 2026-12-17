@@ -131,6 +131,9 @@ typedef struct {
     PDoubleList pAnswerTransceivers;
 
     volatile ATOMIC_BOOL sctpIsEnabled;
+    /* Set by peerConnectionBeginClose. Here rather than on the SCTP session,
+     * which may not exist yet when it is set. */
+    volatile ATOMIC_BOOL closing;
 
     CHAR localIceUfrag[LOCAL_ICE_UFRAG_LEN + 1];
     CHAR localIcePwd[LOCAL_ICE_PWD_LEN + 1];

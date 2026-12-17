@@ -526,33 +526,22 @@ CleanUp:
  * freed while one of its sends is still running.
  *
  * app_webrtc_send_data_channel_message finds a session under
- * streamingSessionListReadLock, drops the lock, and sends through it. The
- * monitor removes a session from the list and frees it, on the reasoning that
- * nothing else can reach it -- which a send that found it a moment earlier
- * still can. A send waiting seconds for SCTP buffer space on a network that has
- * gone is exactly the window. Seen: an interrupt watchdog in usrsctp_sendv
- * from bb_send, on a mutex in memory freeSctpSession had just released. Then
- * measured with this table reporting only: every teardown on a network drop
- * freed a session under a send, video's or bb_send's, one of them 3980 ms in.
- * Most did not crash, because the memory had not been reused yet.
+ * streamingSessionListReadLock, drops the lock, and sends through it, so a
+ * session the monitor has just taken off the list can still be in use. The
+ * usual case is a send waiting for SCTP buffer space on a network that has
+ * gone; freeing under one was seen to crash in usrsctp_sendv.
  *
  * A table beside the sessions rather than a count inside them, so that nothing
  * here touches a session that might already be freed: a slot holds the pointer
- * only as a key. Sized for every task that sends at once -- bb_send, video,
- * audio -- with room over; one sender sends to its peers in turn.
+ * only as a key. Sized for every task that sends at once (bb_send, video,
+ * audio) with room over; one sender sends to its peers in turn.
  */
 #define INFLIGHT_MAX 8
 
-/* How long a teardown waits for sends before freeing anyway. Over the ordered
- * channel's SCTP wait (SCTP_SEND_BUFFER_MAX_WAIT_MS, 15 s), which is the
- * longest a send can hold on, so reaching it means a send is stuck somewhere
- * else -- worth a line in the log, and not worth a teardown that never ends.
- *
- * Long, and knowingly: a teardown that catches a settings frame mid-wait can
- * take most of it (4.5 s was the longest seen). The cure is for that wait to
- * end when its session starts closing, which needs a flag carried down to the
- * SCTP session; not done yet. */
-#define INFLIGHT_DRAIN_MS 16000
+/* How long a teardown waits for sends. begin_close ends an SCTP wait at its
+ * next retry, so a send still running after this is stuck somewhere else,
+ * and the session is parked on the zombie list rather than freed under it. */
+#define INFLIGHT_DRAIN_MS 5000
 static struct {
     PAppWebRTCSession session;
     const char *task;
@@ -601,57 +590,68 @@ static int inflight_count(PAppWebRTCSession session, const char **task)
     return n;
 }
 
-/* Wait for the session's sends to finish before it is freed.
+/* Wait for the session's sends to finish before it is freed. True once none
+ * is left, false on timeout, when the session must not be freed.
  *
  * No new one can start: the session is out of webrtcSessionList and has
  * terminateFlag set, and a send checks both under the list lock before it
- * enters the table. So this only waits out the ones already running -- on a
- * network that has gone, the ordered channel's wait for SCTP buffer space. */
-static void inflight_drain(PAppWebRTCSession session, const char *peer_id)
+ * enters the table. So this only waits out the ones already running. */
+static BOOL inflight_drain(PAppWebRTCSession session, const char *peer_id)
 {
     const char *task = NULL;
     int64_t t0 = esp_timer_get_time();
     if (inflight_count(session, NULL) == 0) {
-        return;
+        return TRUE;
     }
     while (inflight_count(session, &task) > 0) {
         if (esp_timer_get_time() - t0 >= (int64_t) INFLIGHT_DRAIN_MS * 1000) {
-            ESP_LOGW(TAG, "teardown of %s: a send by %s still running after %d ms; "
-                          "freeing anyway", peer_id, task ? task : "?", INFLIGHT_DRAIN_MS);
-            return;
+            ESP_LOGE(TAG, "teardown of %s: a send by %s still running after %d ms; "
+                          "not freeing the session under it",
+                     peer_id, task ? task : "?", INFLIGHT_DRAIN_MS);
+            return FALSE;
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     ESP_LOGI(TAG, "teardown of %s waited %lld ms for sends", peer_id,
              (long long) ((esp_timer_get_time() - t0) / 1000));
+    return TRUE;
 }
 
-STATUS freeAppWebRTCSession(PAppWebRTCSession* ppAppWebRTCSession)
+/* Sessions whose sends outlasted INFLIGHT_DRAIN_MS: off the list, terminated,
+ * not yet freed. The cleanup loop finishes each once nothing is in flight for
+ * it (reap_zombies). Full means a leak, logged. */
+#define ZOMBIE_MAX 4
+static PAppWebRTCSession s_zombies[ZOMBIE_MAX];
+static portMUX_TYPE s_zombie_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* Slots in use, or -1 if the list was full and the session was not added. */
+static int zombie_add(PAppWebRTCSession session)
 {
-    STATUS retStatus = STATUS_SUCCESS;
-    PAppWebRTCSession pAppWebRTCSession = NULL;
-    PSampleConfiguration pSampleConfiguration;
+    int n = 0, added = 0;
+    taskENTER_CRITICAL(&s_zombie_mux);
+    for (int i = 0; i < ZOMBIE_MAX; i++) {
+        if (s_zombies[i] == NULL && !added) {
+            s_zombies[i] = session;
+            added = 1;
+        }
+        if (s_zombies[i] != NULL) {
+            n++;
+        }
+    }
+    taskEXIT_CRITICAL(&s_zombie_mux);
+    return added ? n : -1;
+}
 
-    CHK(ppAppWebRTCSession != NULL, STATUS_NULL_ARG);
-    pAppWebRTCSession = *ppAppWebRTCSession;
-    CHK(pAppWebRTCSession != NULL && pAppWebRTCSession->pSampleConfiguration != NULL, retStatus);
-    pSampleConfiguration = pAppWebRTCSession->pSampleConfiguration;
-
-    DLOGD("Freeing WebRTC session with peer id: %s ", pAppWebRTCSession->peerId);
-
-    ATOMIC_STORE_BOOL(&pAppWebRTCSession->terminateFlag, TRUE);
-    inflight_drain(pAppWebRTCSession, pAppWebRTCSession->peerId);
+/* The second half of a teardown, once no send can touch the session. */
+static VOID finishSessionFree(PAppWebRTCSession pAppWebRTCSession)
+{
+    PSampleConfiguration pSampleConfiguration = pAppWebRTCSession->pSampleConfiguration;
 
     if (pAppWebRTCSession->shutdownCallback != NULL) {
         pAppWebRTCSession->shutdownCallback(pAppWebRTCSession->shutdownCallbackCustomData, pAppWebRTCSession);
     }
 
-    // =================================================================
-    // UNIFIED SESSION CLEANUP: Interface Only
-    // =================================================================
-
     if (pAppWebRTCSession->interface_session_handle != NULL) {
-        // Interface path: Call interface destroy_session (handles stats collection internally)
         ESP_LOGI(TAG, "Cleaning up interface session for peer: %s", pAppWebRTCSession->peerId);
 
         webrtc_peer_connection_if_t* pc_interface = gWebRtcAppConfig.peer_connection_if;
@@ -668,14 +668,68 @@ STATUS freeAppWebRTCSession(PAppWebRTCSession* ppAppWebRTCSession)
         }
 
         pAppWebRTCSession->interface_session_handle = NULL;
-        // Mark for monitor loop to remove and decrement count
-        ATOMIC_STORE_BOOL(&pAppWebRTCSession->terminateFlag, TRUE);
         CVAR_BROADCAST(pSampleConfiguration->cvar);
     } else {
         ESP_LOGW(TAG, "Session has no interface_session_handle for peer: %s", pAppWebRTCSession->peerId);
     }
 
     SAFE_MEMFREE(pAppWebRTCSession);
+}
+
+/* Finish the zombies whose sends have ended. Cleanup loop only, no lock
+ * held; this is the only remover, so a slot seen here stays put. */
+static VOID reap_zombies(VOID)
+{
+    for (int i = 0; i < ZOMBIE_MAX; i++) {
+        PAppWebRTCSession z;
+        int left = 0;
+        taskENTER_CRITICAL(&s_zombie_mux);
+        z = s_zombies[i];
+        taskEXIT_CRITICAL(&s_zombie_mux);
+        if (z == NULL || inflight_count(z, NULL) > 0) {
+            continue;
+        }
+        taskENTER_CRITICAL(&s_zombie_mux);
+        s_zombies[i] = NULL;
+        for (int j = 0; j < ZOMBIE_MAX; j++) {
+            left += (s_zombies[j] != NULL);
+        }
+        taskEXIT_CRITICAL(&s_zombie_mux);
+        ESP_LOGW(TAG, "zombie session %s: its send ended; freeing it (%d zombies left)", z->peerId, left);
+        finishSessionFree(z);
+    }
+}
+
+STATUS freeAppWebRTCSession(PAppWebRTCSession* ppAppWebRTCSession)
+{
+    STATUS retStatus = STATUS_SUCCESS;
+    PAppWebRTCSession pAppWebRTCSession = NULL;
+
+    CHK(ppAppWebRTCSession != NULL, STATUS_NULL_ARG);
+    pAppWebRTCSession = *ppAppWebRTCSession;
+    CHK(pAppWebRTCSession != NULL && pAppWebRTCSession->pSampleConfiguration != NULL, retStatus);
+
+    DLOGD("Freeing WebRTC session with peer id: %s ", pAppWebRTCSession->peerId);
+
+    ATOMIC_STORE_BOOL(&pAppWebRTCSession->terminateFlag, TRUE);
+    /* Cut short any send waiting for SCTP buffer space, so the drain is
+     * quick. */
+    if (pAppWebRTCSession->interface_session_handle != NULL &&
+        gWebRtcAppConfig.peer_connection_if != NULL &&
+        gWebRtcAppConfig.peer_connection_if->begin_close != NULL) {
+        gWebRtcAppConfig.peer_connection_if->begin_close(pAppWebRTCSession->interface_session_handle);
+    }
+    if (!inflight_drain(pAppWebRTCSession, pAppWebRTCSession->peerId)) {
+        int zombies = zombie_add(pAppWebRTCSession);
+        if (zombies < 0) {
+            ESP_LOGE(TAG, "zombie list full (%d); LEAKING session %s", ZOMBIE_MAX, pAppWebRTCSession->peerId);
+        } else {
+            ESP_LOGE(TAG, "session %s parked until its send ends (%d zombies)", pAppWebRTCSession->peerId, zombies);
+        }
+        CHK(FALSE, STATUS_OPERATION_TIMED_OUT);
+    }
+
+    finishSessionFree(pAppWebRTCSession);
 
 CleanUp:
 
@@ -884,6 +938,18 @@ CleanUp:
     return retStatus;
 }
 
+/* Whether any listed session is marked for teardown. Called with
+ * sampleConfigurationObjLock held. */
+static BOOL any_terminated_locked(PSampleConfiguration pSampleConfiguration)
+{
+    for (UINT32 i = 0; i < pSampleConfiguration->streamingSessionCount; ++i) {
+        if (ATOMIC_LOAD_BOOL(&pSampleConfiguration->webrtcSessionList[i]->terminateFlag)) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 STATUS sessionCleanupWait(PSampleConfiguration pSampleConfiguration, bool isSignalingOnly)
 {
     ENTERS();
@@ -895,6 +961,8 @@ STATUS sessionCleanupWait(PSampleConfiguration pSampleConfiguration, bool isSign
     CHK(pSampleConfiguration != NULL, STATUS_NULL_ARG);
 
     while (!ATOMIC_LOAD_BOOL(&pSampleConfiguration->appTerminateFlag)) {
+        reap_zombies();
+
         // Get the signaling client state
         MUTEX_LOCK(pSampleConfiguration->sampleConfigurationObjLock);
         sampleConfigurationObjLockLocked = TRUE;
@@ -934,6 +1002,9 @@ STATUS sessionCleanupWait(PSampleConfiguration pSampleConfiguration, bool isSign
                 MUTEX_UNLOCK(pSampleConfiguration->streamingSessionListReadLock);
                 streamingSessionListReadLockLocked = FALSE;
 
+                /* app_webrtc_trigger_offer may be waiting for this slot. */
+                CVAR_BROADCAST(pSampleConfiguration->cvar);
+
                 // Quit the for loop as we have modified the collection and the for loop iterator
                 break;
             }
@@ -946,16 +1017,18 @@ STATUS sessionCleanupWait(PSampleConfiguration pSampleConfiguration, bool isSign
          * has been seen not to return at all. Holding the lock across it stops
          * every new offer on the device, not just this session: trigger_offer
          * takes the same lock, so one wedged teardown answers every later
-         * request with offer_timeout. */
+         * request with offer_timeout.
+         *
+         * Then straight back to the top, without waiting: others may have been
+         * marked meanwhile, and a broadcast sent while this was busy had no
+         * one to wake. */
         if (pAppWebRTCSession != NULL) {
             MUTEX_UNLOCK(pSampleConfiguration->sampleConfigurationObjLock);
             sampleConfigurationObjLockLocked = FALSE;
 
             CHK_LOG_ERR(freeAppWebRTCSession(&pAppWebRTCSession));
             pAppWebRTCSession = NULL;
-
-            MUTEX_LOCK(pSampleConfiguration->sampleConfigurationObjLock);
-            sampleConfigurationObjLockLocked = TRUE;
+            continue;
         }
 
         // Signaling reconnection should be handled by the signaling interface implementation
@@ -1085,8 +1158,14 @@ STATUS sessionCleanupWait(PSampleConfiguration pSampleConfiguration, bool isSign
             // Check if any lingering pending message queues
             CHK_STATUS(removeExpiredMessageQueues(pSampleConfiguration->pPendingSignalingMessageForRemoteClient));
         }
-        // periodically wake up and clean up terminated streaming session
-        CVAR_WAIT(pSampleConfiguration->cvar, pSampleConfiguration->sampleConfigurationObjLock, SAMPLE_SESSION_CLEANUP_WAIT_PERIOD);
+        /* Wait for a broadcast or the next periodic pass, unless a session
+         * was marked since the scan above. A mark made under this lock
+         * (make_room_locked) is always seen here or by the next scan; one
+         * made without it (peer state, close_peer) can slip in between this
+         * check and the wait and then waits for the next pass. */
+        if (!any_terminated_locked(pSampleConfiguration)) {
+            CVAR_WAIT(pSampleConfiguration->cvar, pSampleConfiguration->sampleConfigurationObjLock, SAMPLE_SESSION_CLEANUP_WAIT_PERIOD);
+        }
         MUTEX_UNLOCK(pSampleConfiguration->sampleConfigurationObjLock);
         sampleConfigurationObjLockLocked = FALSE;
     }
@@ -2190,37 +2269,6 @@ CleanUp:
     return retStatus;
 }
 
-/**
- * @brief Create and send an offer as the initiator
- *
- * This function creates a WebRTC offer and sends it via the registered signaling callback.
- * It's used when the local peer is the initiator in the session.
- *
- * @param pPeerId Peer ID to send the offer to
- * @return STATUS code of the execution
- */
-bool app_webrtc_at_capacity(uint32_t *pActive, uint32_t *pMax)
-{
-    PSampleConfiguration pSampleConfiguration = gSampleConfiguration;
-    UINT32 active, max;
-
-    if (pSampleConfiguration == NULL) {
-        return FALSE;
-    }
-
-    /* Read without the lock, deliberately -- see the header. */
-    active = pSampleConfiguration->streamingSessionCount;
-    max = (UINT32) ARRAY_SIZE(pSampleConfiguration->webrtcSessionList);
-
-    if (pActive != NULL) {
-        *pActive = active;
-    }
-    if (pMax != NULL) {
-        *pMax = max;
-    }
-    return active >= max;
-}
-
 /* LOCAL PATCH (BitBang): make room for a new viewer when every slot is taken.
  *
  * A full device used to refuse outright, and what fills it is often not
@@ -2234,16 +2282,26 @@ bool app_webrtc_at_capacity(uint32_t *pActive, uint32_t *pMax)
  * APP_WEBRTC_STUCK_OFFER_AGE ago, gives way: a new request is likelier to be
  * a person than an attempt that has stalled. A session that did connect is
  * never taken -- a quiet one is bitbang_stream's to judge, and it closes a
- * silent viewer within seconds anyway. Called with sampleConfigurationObjLock
- * held. True if one was marked. */
+ * silent viewer within seconds anyway.
+ *
+ * A session already marked (close_peer, a failed connection, a reload of
+ * this same page) is room on its way, so nothing more is taken.
+ *
+ * Called with sampleConfigurationObjLock held. True if a slot is on its way
+ * free, and the cleanup loop has been woken to free it. */
 static BOOL make_room_locked(PSampleConfiguration pSampleConfiguration)
 {
     PAppWebRTCSession oldest = NULL;
     UINT64 now = GETTIME();
 
+    if (any_terminated_locked(pSampleConfiguration)) {
+        CVAR_BROADCAST(pSampleConfiguration->cvar);
+        return TRUE;
+    }
+
     for (UINT32 i = 0; i < pSampleConfiguration->streamingSessionCount; ++i) {
         PAppWebRTCSession s = pSampleConfiguration->webrtcSessionList[i];
-        if (s == NULL || ATOMIC_LOAD_BOOL(&s->terminateFlag)) {
+        if (s == NULL) {
             continue;
         }
         if (ATOMIC_LOAD_BOOL(&s->everConnected) || s->offerReceiveTime == 0 ||
@@ -2266,6 +2324,15 @@ static BOOL make_room_locked(PSampleConfiguration pSampleConfiguration)
     return TRUE;
 }
 
+/**
+ * @brief Create and send an offer as the initiator
+ *
+ * This function creates a WebRTC offer and sends it via the registered signaling callback.
+ * It's used when the local peer is the initiator in the session.
+ *
+ * @param pPeerId Peer ID to send the offer to
+ * @return STATUS code of the execution; WEBRTC_STATUS_SESSIONS_FULL when no slot is free
+ */
 int app_webrtc_trigger_offer(char *pPeerId)
 {
     STATUS retStatus = STATUS_SUCCESS;
@@ -2284,45 +2351,47 @@ int app_webrtc_trigger_offer(char *pPeerId)
     MUTEX_LOCK(pSampleConfiguration->sampleConfigurationObjLock);
     locked = TRUE;
 
-    // Check if we already have a session for this peer
     UINT32 clientIdHash = COMPUTE_CRC32((PBYTE) pPeerId, (UINT32) STRLEN(pPeerId));
     BOOL peerConnectionFound = FALSE;
+    BOOL reuse = FALSE;
 
-    CHK_STATUS(hashTableContains(pSampleConfiguration->pRtcPeerConnectionForRemoteClient, clientIdHash, &peerConnectionFound));
-
-    if (peerConnectionFound) {
-        ESP_LOGW(TAG, "Peer connection already exists for %s, reusing it", pPeerId);
-        UINT64 hashValue = 0;
-        CHK_STATUS(hashTableGet(pSampleConfiguration->pRtcPeerConnectionForRemoteClient, clientIdHash, &hashValue));
-        pAppWebRTCSession = (PAppWebRTCSession) HANDLE_TO_POINTER(hashValue);
-    } else {
-        // Create new streaming session - check limits (bridge mode handled in wrapper)
-        if (pSampleConfiguration->streamingSessionCount >= ARRAY_SIZE(pSampleConfiguration->webrtcSessionList)) {
+    /* Make sure there is room, and no earlier session for this peer on its way
+     * out (a reload, or close_peer), within APP_WEBRTC_MAKE_ROOM_WAIT_MS. The
+     * cleanup loop frees either and broadcasts; CVAR_WAIT lets go of this lock
+     * so it can. A live session for this peer already has its offer out. */
+    int64_t deadlineUs = esp_timer_get_time() + (int64_t) APP_WEBRTC_MAKE_ROOM_WAIT_MS * 1000;
+    for (;;) {
+        CHK_STATUS(hashTableContains(pSampleConfiguration->pRtcPeerConnectionForRemoteClient, clientIdHash, &peerConnectionFound));
+        if (peerConnectionFound) {
+            UINT64 hashValue = 0;
+            CHK_STATUS(hashTableGet(pSampleConfiguration->pRtcPeerConnectionForRemoteClient, clientIdHash, &hashValue));
+            pAppWebRTCSession = (PAppWebRTCSession) HANDLE_TO_POINTER(hashValue);
+            if (!ATOMIC_LOAD_BOOL(&pAppWebRTCSession->terminateFlag)) {
+                reuse = TRUE;
+                break;
+            }
+            pAppWebRTCSession = NULL;
+            CVAR_BROADCAST(pSampleConfiguration->cvar);
+        } else if (pSampleConfiguration->streamingSessionCount >= ARRAY_SIZE(pSampleConfiguration->webrtcSessionList)) {
             if (!make_room_locked(pSampleConfiguration)) {
-                ESP_LOGE(TAG, "Max streaming sessions reached");
-                CHK(FALSE, STATUS_INVALID_OPERATION);
+                ESP_LOGW(TAG, "Max streaming sessions reached");
+                CHK(FALSE, WEBRTC_STATUS_SESSIONS_FULL);
             }
-            /* The cleanup loop frees the slot, and needs this lock to. A
-             * teardown takes a few hundred ms (kvs_teardown's stages). */
-            MUTEX_UNLOCK(pSampleConfiguration->sampleConfigurationObjLock);
-            locked = FALSE;
-            for (int waited = 0; waited < APP_WEBRTC_MAKE_ROOM_WAIT_MS &&
-                 pSampleConfiguration->streamingSessionCount >= ARRAY_SIZE(pSampleConfiguration->webrtcSessionList);
-                 waited += 50) {
-                THREAD_SLEEP(50 * HUNDREDS_OF_NANOS_IN_A_MILLISECOND);
-            }
-            MUTEX_LOCK(pSampleConfiguration->sampleConfigurationObjLock);
-            locked = TRUE;
-            if (pSampleConfiguration->streamingSessionCount >= ARRAY_SIZE(pSampleConfiguration->webrtcSessionList)) {
-                ESP_LOGE(TAG, "Max streaming sessions reached; the stalled session didn't clear in time");
-                CHK(FALSE, STATUS_INVALID_OPERATION);
-            }
-            /* Unlocked, so look again: the peer may have a session by now. */
-            CHK_STATUS(hashTableContains(pSampleConfiguration->pRtcPeerConnectionForRemoteClient, clientIdHash,
-                                         &peerConnectionFound));
-            CHK(!peerConnectionFound, STATUS_INVALID_OPERATION);
+        } else {
+            break;
         }
+        int64_t leftUs = deadlineUs - esp_timer_get_time();
+        if (leftUs <= 0) {
+            ESP_LOGW(TAG, "No session slot for %s; the closing one didn't clear in time", pPeerId);
+            CHK(FALSE, WEBRTC_STATUS_SESSIONS_FULL);
+        }
+        CVAR_WAIT(pSampleConfiguration->cvar, pSampleConfiguration->sampleConfigurationObjLock,
+                  (UINT64) leftUs * 10);    /* microseconds to 100 ns units */
+    }
 
+    if (reuse) {
+        ESP_LOGW(TAG, "Peer connection already exists for %s, reusing it", pPeerId);
+    } else {
         // =================================================================
         // UNIFIED SESSION CREATION FOR TRIGGER OFFER: Interface OR Legacy
         // =================================================================
@@ -2354,7 +2423,7 @@ int app_webrtc_trigger_offer(char *pPeerId)
             NULL,  // Use client-level data channel config
             &session_handle);
 
-        if (create_status != WEBRTC_STATUS_SUCCESS) {
+        if (create_status != WEBRTC_STATUS_SUCCESS || session_handle == NULL) {
             ESP_LOGE("app_webrtc", "Failed to create peer connection session: 0x%08x", create_status);
             CHK(FALSE, STATUS_INTERNAL_ERROR);
         }
@@ -2422,7 +2491,9 @@ int app_webrtc_trigger_offer(char *pPeerId)
         }
 
         // Add to the list and hash table
+        MUTEX_LOCK(pSampleConfiguration->streamingSessionListReadLock);
         pSampleConfiguration->webrtcSessionList[pSampleConfiguration->streamingSessionCount++] = pAppWebRTCSession;
+        MUTEX_UNLOCK(pSampleConfiguration->streamingSessionListReadLock);
 
         CHK_STATUS(hashTablePut(pSampleConfiguration->pRtcPeerConnectionForRemoteClient, clientIdHash, POINTER_TO_HANDLE(pAppWebRTCSession)));
     }
@@ -2430,44 +2501,11 @@ int app_webrtc_trigger_offer(char *pPeerId)
     MUTEX_UNLOCK(pSampleConfiguration->sampleConfigurationObjLock);
     locked = FALSE;
 
-    webrtc_peer_connection_if_t* pc_interface = gWebRtcAppConfig.peer_connection_if;
-
-    if (pc_interface != NULL) {
-        DLOGD("Creating offer using peer connection interface");
-
-        // Check if session already exists for this peer
-        if (pAppWebRTCSession->interface_session_handle != NULL) {
-            DLOGD("Using existing session with handle: %p", (void *)pAppWebRTCSession->interface_session_handle);
-            raiseEvent(APP_WEBRTC_EVENT_SENT_OFFER, 0, pPeerId, "Using existing session");
-        } else {
-            DLOGD("Creating new session as initiator, will auto-generate offer");
-            // Create session as initiator - this will automatically generate and send offer
-            void* session_handle = NULL;
-            WEBRTC_STATUS create_status = pc_interface->create_session(
-                g_kvs_webrtc_client, pPeerId, TRUE, NULL, &session_handle);  // TRUE = is_initiator, NULL = use client config
-
-            if (create_status != WEBRTC_STATUS_SUCCESS) {
-                ESP_LOGE(TAG, "Failed to create initiator session via interface: 0x%08" PRIx32, (UINT32) create_status);
-                CHK(FALSE, STATUS_INTERNAL_ERROR);
-            }
-
-            // Store the session handle
-            pAppWebRTCSession->interface_session_handle = session_handle;
-
-            // Set callbacks for this session - IMPORTANT: This must happen BEFORE auto-offer generation
-            ESP_LOGI(TAG, "Setting callbacks for session with pAppWebRTCSession=%p", (void *)pAppWebRTCSession);
-            WEBRTC_STATUS cb_status = pc_interface->set_callbacks(session_handle, POINTER_TO_HANDLE(pAppWebRTCSession),
-                                                  peerOutboundMessageWrapper, peerConnectionStateChangedWrapper);
-            if (cb_status != WEBRTC_STATUS_SUCCESS) {
-                ESP_LOGE(TAG, "Failed to set session callbacks: 0x%08" PRIx32, (UINT32) cb_status);
-                CHK(FALSE, STATUS_INTERNAL_ERROR);
-            }
-
-            ESP_LOGI(TAG, "Initiator session created, offer should be auto-generated");
-
-            raiseEvent(APP_WEBRTC_EVENT_SENT_OFFER, 0, pPeerId, "Triggered offer creation via interface");
-        }
-    }
+    /* The session is not touched past the unlock: the cleanup loop may free
+     * it at any time from here. The offer itself went out from set_callbacks
+     * above, or, when reused, when that session was created. */
+    raiseEvent(APP_WEBRTC_EVENT_SENT_OFFER, 0, pPeerId,
+               reuse ? "Using existing session" : "Triggered offer creation via interface");
 
     ESP_LOGD(TAG, "Offer sent successfully to peer: %s", pPeerId);
 
@@ -2477,7 +2515,7 @@ CleanUp:
         MUTEX_UNLOCK(pSampleConfiguration->sampleConfigurationObjLock);
     }
 
-    if (STATUS_FAILED(retStatus)) {
+    if (STATUS_FAILED(retStatus) && retStatus != WEBRTC_STATUS_SESSIONS_FULL) {
         ESP_LOGE(TAG, "Failed to create and send offer: 0x%08" PRIx32, (UINT32) retStatus);
     }
 

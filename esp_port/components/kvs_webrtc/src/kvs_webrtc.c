@@ -709,6 +709,16 @@ CleanUp:
 /**
  * @brief Destroy a KVS peer connection session
  */
+static WEBRTC_STATUS kvs_pc_begin_close(void *pSession)
+{
+    kvs_pc_session_t *session = (kvs_pc_session_t *) pSession;
+    if (session == NULL || session->peer_connection == NULL) {
+        return WEBRTC_STATUS_NULL_ARG;
+    }
+    peerConnectionBeginClose(session->peer_connection);
+    return WEBRTC_STATUS_SUCCESS;
+}
+
 static WEBRTC_STATUS kvs_pc_destroy_session(void *pSession)
 {
     STATUS retStatus = STATUS_SUCCESS;
@@ -1749,6 +1759,7 @@ webrtc_peer_connection_if_t* kvs_peer_connection_if_get(void)
         .get_link = kvs_pc_get_link,
         .set_data_channel_callbacks = kvs_pc_set_data_channel_callbacks,
         .send_data_channel_message = kvs_pc_send_data_channel_message,
+        .begin_close = kvs_pc_begin_close,
     };
 
     return &kvs_peer_connection_if;

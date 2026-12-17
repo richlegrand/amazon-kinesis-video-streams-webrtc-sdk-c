@@ -50,9 +50,10 @@ typedef enum {
 
     // Room for additional signaling errors (137-255)
 
-    // === Peer Connection Errors (256-383) - Reserved ===
+    // === Peer Connection Errors (256-383) ===
     WEBRTC_STATUS_PEER_CONNECTION_BASE = 256,
-    // Future peer connection specific errors...
+    // Every session slot is in use (app_webrtc_trigger_offer)
+    WEBRTC_STATUS_SESSIONS_FULL = 257,
 
     // === Media Errors (384-511) - Reserved ===
     WEBRTC_STATUS_MEDIA_BASE = 384,
@@ -400,6 +401,10 @@ typedef struct {
                                                bool isBinary,
                                                const uint8_t *pMessage,
                                                uint32_t messageLen);
+
+    // Make sends on this session stop waiting for buffer space, ahead of
+    // destroy_session. Optional; called from any thread.
+    WEBRTC_STATUS (*begin_close)(void *pSession);
 } webrtc_peer_connection_if_t;
 
 #ifdef __cplusplus

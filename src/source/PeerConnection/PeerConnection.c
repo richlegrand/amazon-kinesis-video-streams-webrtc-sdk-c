@@ -137,6 +137,7 @@ STATUS allocateSctp(PKvsPeerConnection pKvsPeerConnection)
     sctpSessionCallbacks.dataChannelMessageFunc = onSctpSessionDataChannelMessage;
     sctpSessionCallbacks.dataChannelOpenFunc = onSctpSessionDataChannelOpen;
     sctpSessionCallbacks.customData = (UINT64) pKvsPeerConnection;
+    sctpSessionCallbacks.pClosing = &pKvsPeerConnection->closing;
     /* Before the session exists, so the first conn_output already has
        somewhere to put its packet. A failure here is not fatal: the callback
        falls back to encrypting inline, which is what it always did. */
@@ -2027,6 +2028,16 @@ CleanUp:
 
     LEAVES();
     return retStatus;
+}
+
+STATUS peerConnectionBeginClose(PRtcPeerConnection pPeerConnection)
+{
+    PKvsPeerConnection pKvsPeerConnection = (PKvsPeerConnection) pPeerConnection;
+    if (pKvsPeerConnection == NULL) {
+        return STATUS_NULL_ARG;
+    }
+    ATOMIC_STORE_BOOL(&pKvsPeerConnection->closing, TRUE);
+    return STATUS_SUCCESS;
 }
 
 NullableBool canTrickleIceCandidates(PRtcPeerConnection pPeerConnection)
