@@ -262,6 +262,41 @@ CleanUp:
 static volatile BOOL gSctpTimerRunning = FALSE;
 static TID gSctpTimerTid = INVALID_TID_VALUE;
 
+/* Signals from usrsctp, for the waits in freeSctpSession and
+ * deinitSctpSession. onSctpEndpointFreed and onSctpAddressWorkDone bump
+ * gSctpEventGen under gSctpEventLock and broadcast gSctpEventCvar; a waiter
+ * rechecks its condition on every bump (sctpWaitFor).
+ *
+ * They are created once and never freed: a callback can still be returning
+ * from MUTEX_UNLOCK after its waiter has moved on, so no point is safe to
+ * free them, and one mutex and cvar for the process cost nothing.
+ *
+ * gSctpTeardownLock serializes freeSctpSession from shutdown through the end
+ * of the address-change walk its deregister starts, so one session's endpoint
+ * is never freed while another's walk is on the endpoint list. */
+static MUTEX gSctpEventLock = INVALID_MUTEX_VALUE;
+static CVAR gSctpEventCvar = INVALID_CVAR_VALUE;
+static UINT64 gSctpEventGen = 0;
+/* Endpoints with a free callback registered that has not run yet. */
+static UINT32 gSctpLiveEndpoints = 0;
+/* Of those, endpoints already closed: a free is outstanding. Nonzero after
+ * freeSctpSession's wait means some earlier session's free outlived its
+ * safety net and will finish later, on a kill timer, outside
+ * gSctpTeardownLock. */
+static UINT32 gSctpClosingEndpoints = 0;
+static MUTEX gSctpTeardownLock = INVALID_MUTEX_VALUE;
+/* usrsctp is initialized. Stays set when deinitSctpSession gives up with
+ * endpoints still held, so a later initSctpSession does not re-run
+ * usrsctp_init over them. */
+static BOOL gUsrsctpUp = FALSE;
+static BOOL gSctpDeregisterSkipLogged = FALSE;
+
+/* defaultCreateMutex hands back one of these shared globals when it cannot
+ * allocate (kvs_utils mutex.c). Two of the locks here sharing one
+ * non-reentrant mutex would deadlock, so initSctpSession refuses them. */
+extern pthread_mutex_t globalKvsReentrantMutex;
+extern pthread_mutex_t globalKvsNonReentrantMutex;
+
 static PVOID sctpTimerRoutine(PVOID arg)
 {
     UNUSED_PARAM(arg);
@@ -272,27 +307,172 @@ static PVOID sctpTimerRoutine(PVOID arg)
     return NULL;
 }
 
+static VOID sctpSignalEvent(VOID)
+{
+    MUTEX_LOCK(gSctpEventLock);
+    gSctpEventGen++;
+    CVAR_BROADCAST(gSctpEventCvar);
+    MUTEX_UNLOCK(gSctpEventLock);
+}
+
+/* usrsctp's free callback (usrsctp_set_free_callback), run once at the end of
+ * sctp_inpcb_free: inside usrsctp_close when nothing held the endpoint, or
+ * later on the timer thread when a kill timer finished a deferred free. The
+ * flag is written under gSctpEventLock, so the waiter in freeSctpSession can
+ * only see it, and free the session, after this has let go of the lock;
+ * after that only the global lock and cvar are touched. */
+static VOID onSctpEndpointFreed(PVOID arg)
+{
+    PSctpSession pSctpSession = (PSctpSession) arg;
+
+    MUTEX_LOCK(gSctpEventLock);
+    pSctpSession->endpointFreed = TRUE;
+    gSctpLiveEndpoints--;
+    if (pSctpSession->closeStarted) {
+        gSctpClosingEndpoints--;
+    }
+    gSctpEventGen++;
+    CVAR_BROADCAST(gSctpEventCvar);
+    MUTEX_UNLOCK(gSctpEventLock);
+}
+
+/* usrsctp's address-work callback (usrsctp_set_address_work_callback): an
+ * address-change iterator has left the endpoint list. */
+static VOID onSctpAddressWorkDone(VOID)
+{
+    sctpSignalEvent();
+}
+
+static BOOL sctpEndpointFreed(PVOID arg)
+{
+    BOOL freed;
+
+    MUTEX_LOCK(gSctpEventLock);
+    freed = ((PSctpSession) arg)->endpointFreed;
+    MUTEX_UNLOCK(gSctpEventLock);
+    return freed;
+}
+
+static BOOL sctpAddressWorkDone(PVOID arg)
+{
+    UNUSED_PARAM(arg);
+    return usrsctp_address_work_pending() == 0;
+}
+
+static BOOL sctpIsSharedMutex(MUTEX mutex)
+{
+    return mutex == POINTER_TO_HANDLE(&globalKvsReentrantMutex) || mutex == POINTER_TO_HANDLE(&globalKvsNonReentrantMutex);
+}
+
+static BOOL sctpNoLiveEndpoints(PVOID arg)
+{
+    BOOL none;
+
+    UNUSED_PARAM(arg);
+    MUTEX_LOCK(gSctpEventLock);
+    none = (gSctpLiveEndpoints == 0);
+    MUTEX_UNLOCK(gSctpEventLock);
+    return none;
+}
+
+/* Blocks until done(arg) holds, woken by the callbacks above; timeout is only
+ * a safety net. done runs without gSctpEventLock held, since it may call into
+ * usrsctp and the callbacks can run under usrsctp's locks. The generation is
+ * read before done, so a callback that lands between the check and the wait
+ * is not missed.
+ *
+ * The deadline is on esp_timer, which is monotonic; GETTIME is the wall clock
+ * and an SNTP step would move it. CVAR_WAIT is given what remains as a
+ * duration (ESP-IDF's timedwait turns it back into ticks at once), so a step
+ * can only matter in the instant between the two. */
+static BOOL sctpWaitFor(BOOL (*done)(PVOID), PVOID arg, UINT64 timeout)
+{
+    INT64 deadlineUs = esp_timer_get_time() + (INT64) (timeout / HUNDREDS_OF_NANOS_IN_A_MICROSECOND), nowUs;
+    UINT64 gen;
+    BOOL moved;
+
+    for (;;) {
+        MUTEX_LOCK(gSctpEventLock);
+        gen = gSctpEventGen;
+        MUTEX_UNLOCK(gSctpEventLock);
+        if (done(arg)) {
+            return TRUE;
+        }
+        MUTEX_LOCK(gSctpEventLock);
+        while (gen == gSctpEventGen && (nowUs = esp_timer_get_time()) < deadlineUs) {
+            CVAR_WAIT(gSctpEventCvar, gSctpEventLock, (UINT64) (deadlineUs - nowUs) * HUNDREDS_OF_NANOS_IN_A_MICROSECOND);
+        }
+        moved = (gen != gSctpEventGen);
+        MUTEX_UNLOCK(gSctpEventLock);
+        if (!moved) {
+            return done(arg);
+        }
+    }
+}
+
 STATUS initSctpSession()
 {
     STATUS retStatus = STATUS_SUCCESS;
 
-    usrsctp_init_nothreads(0, (int (*)(void *, void *, size_t, uint8_t, uint8_t))(void*)onSctpOutboundPacket, NULL);
+    if (!IS_VALID_MUTEX_VALUE(gSctpEventLock)) {
+        gSctpEventLock = MUTEX_CREATE(FALSE);
+        if (sctpIsSharedMutex(gSctpEventLock)) {
+            gSctpEventLock = INVALID_MUTEX_VALUE;
+        }
+        CHK(IS_VALID_MUTEX_VALUE(gSctpEventLock), STATUS_NOT_ENOUGH_MEMORY);
+    }
+    if (!IS_VALID_CVAR_VALUE(gSctpEventCvar)) {
+        gSctpEventCvar = CVAR_CREATE();
+        CHK(IS_VALID_CVAR_VALUE(gSctpEventCvar), STATUS_INVALID_OPERATION);
+    }
+    if (!IS_VALID_MUTEX_VALUE(gSctpTeardownLock)) {
+        gSctpTeardownLock = MUTEX_CREATE(FALSE);
+        if (sctpIsSharedMutex(gSctpTeardownLock)) {
+            gSctpTeardownLock = INVALID_MUTEX_VALUE;
+        }
+        CHK(IS_VALID_MUTEX_VALUE(gSctpTeardownLock), STATUS_NOT_ENOUGH_MEMORY);
+    }
 
-    // Disable Explicit Congestion Notification
-    usrsctp_sysctl_set_sctp_ecn_enable(0);
+    if (gUsrsctpUp) {
+        DLOGW("usrsctp still initialized from before (deinit left endpoints held); restarting only the timer thread");
+    } else {
+        usrsctp_init_nothreads(0, (int (*)(void *, void *, size_t, uint8_t, uint8_t))(void*)onSctpOutboundPacket, NULL);
+        usrsctp_set_address_work_callback(onSctpAddressWorkDone);
+
+        // Disable Explicit Congestion Notification
+        usrsctp_sysctl_set_sctp_ecn_enable(0);
+        gUsrsctpUp = TRUE;
+    }
 
     gSctpTimerRunning = TRUE;
     if (STATUS_FAILED(THREAD_CREATE_EX_EXT(&gSctpTimerTid, "sctpTimer", SCTP_TIMER_THREAD_STACK_SIZE, TRUE, sctpTimerRoutine, NULL))) {
-        DLOGE("failed to start the sctp timer thread; retransmission will not happen");
+        DLOGE("failed to start the sctp timer thread; retransmission will not happen, and a session whose endpoint usrsctp cannot free at "
+              "close will be leaked");
         gSctpTimerRunning = FALSE;
         gSctpTimerTid = INVALID_TID_VALUE;
     }
 
+CleanUp:
     return retStatus;
 }
 
 VOID deinitSctpSession()
 {
+    INT64 deadlineUs;
+    UINT32 live;
+
+    /* Keep driving timers until every endpoint is freed and no address walk
+     * is running: a deferred free only completes on a kill timer, and the
+     * address walk only starts from the ADDR_WQ timer. */
+    if (gSctpTimerRunning) {
+        if (!sctpWaitFor(sctpNoLiveEndpoints, NULL, SCTP_DEINIT_DRAIN_TIMEOUT)) {
+            DLOGE("deinit: SCTP endpoints still held by usrsctp after the drain timeout");
+        }
+        if (!sctpWaitFor(sctpAddressWorkDone, NULL, SCTP_DEINIT_DRAIN_TIMEOUT)) {
+            DLOGE("deinit: usrsctp address-change work still pending after the drain timeout");
+        }
+    }
+
     /* Stop driving timers before usrsctp_finish, or the timer thread walks
      * structures it is freeing. */
     if (gSctpTimerRunning) {
@@ -303,10 +483,28 @@ VOID deinitSctpSession()
         }
     }
 
-    // need to block until usrsctp_finish or sctp thread could be calling free objects and cause segfault
+    /* usrsctp_finish refuses while any endpoint exists, and with the timers
+     * stopped a held endpoint never goes, so leave usrsctp up rather than
+     * spin. */
+    MUTEX_LOCK(gSctpEventLock);
+    live = gSctpLiveEndpoints;
+    MUTEX_UNLOCK(gSctpEventLock);
+    if (live != 0) {
+        DLOGE("deinit: %u SCTP endpoints never freed; usrsctp left initialized", live);
+        return;
+    }
+
+    /* With no endpoint left, usrsctp_finish fails only on a contended lock,
+     * so this retries briefly. */
+    deadlineUs = esp_timer_get_time() + (INT64) (SCTP_DEINIT_DRAIN_TIMEOUT / HUNDREDS_OF_NANOS_IN_A_MICROSECOND);
     while (usrsctp_finish() != 0) {
+        if (esp_timer_get_time() >= deadlineUs) {
+            DLOGE("deinit: usrsctp_finish still refusing after the drain timeout; usrsctp left initialized");
+            return;
+        }
         THREAD_SLEEP(DEFAULT_USRSCTP_TEARDOWN_POLLING_INTERVAL);
     }
+    gUsrsctpUp = FALSE;
 }
 
 STATUS createSctpSession(PSctpSessionCallbacks pSctpSessionCallbacks, PSctpSession* ppSctpSession)
@@ -335,6 +533,16 @@ STATUS createSctpSession(PSctpSessionCallbacks pSctpSessionCallbacks, PSctpSessi
 
     CHK((pSctpSession->socket = usrsctp_socket(AF_CONN, SOCK_STREAM, IPPROTO_SCTP, (int (*)(struct socket *, union sctp_sockstore, void *, size_t, struct sctp_rcvinfo, int, void *))(void*)onSctpInboundPacket, NULL, 0, pSctpSession)) != NULL,
         STATUS_SCTP_SESSION_SETUP_FAILED);
+    /* Before anything else can fail, so freeSctpSession always has the
+     * signal to wait for once the socket exists. */
+    CHK(usrsctp_set_free_callback(pSctpSession->socket, onSctpEndpointFreed, pSctpSession) == 1, STATUS_SCTP_SESSION_SETUP_FAILED);
+    pSctpSession->freeCallbackSet = TRUE;
+    MUTEX_LOCK(gSctpEventLock);
+    gSctpLiveEndpoints++;
+    MUTEX_UNLOCK(gSctpEventLock);
+    /* A plain registration queues no address-change work and starts no walk
+     * (sctp_add_addr_to_vrf with dynamic_add 0), so it needs no
+     * serialization with teardown. */
     usrsctp_register_address(pSctpSession);
     CHK_STATUS(configureSctpSocket(pSctpSession->socket));
 
@@ -365,7 +573,8 @@ STATUS freeSctpSession(PSctpSession* ppSctpSession)
     ENTERS();
     STATUS retStatus = STATUS_SUCCESS;
     PSctpSession pSctpSession;
-    UINT64 shutdownTimeout;
+    BOOL teardownLocked = FALSE;
+    UINT32 closing;
 
     CHK(ppSctpSession != NULL, STATUS_NULL_ARG);
 
@@ -377,32 +586,114 @@ STATUS freeSctpSession(PSctpSession* ppSctpSession)
      * the change in shutdownStatus will trigger onSctpOutboundPacket to return -1 */
     ATOMIC_STORE(&pSctpSession->shutdownStatus, SCTP_SESSION_SHUTDOWN_INITIATED);
 
+    /* One teardown at a time, from close until this session's address walk is
+     * over (see gSctpTeardownLock). */
+    MUTEX_LOCK(gSctpTeardownLock);
+    teardownLocked = TRUE;
+
     if (pSctpSession->socket != NULL) {
+        /* Counted before close, since the free callback can run inside it. */
+        if (pSctpSession->freeCallbackSet) {
+            MUTEX_LOCK(gSctpEventLock);
+            pSctpSession->closeStarted = TRUE;
+            gSctpClosingEndpoints++;
+            MUTEX_UNLOCK(gSctpEventLock);
+        }
         usrsctp_set_ulpinfo(pSctpSession->socket, NULL);
         usrsctp_shutdown(pSctpSession->socket, SHUT_RDWR);
         usrsctp_close(pSctpSession->socket);
+        pSctpSession->socket = NULL;
+
+        /* Wait for usrsctp to say it is done with this session: the free
+         * callback runs at the end of sctp_inpcb_free, after every association
+         * is freed and no reference or kill timer is left, so from then on
+         * nothing in usrsctp holds this session's pointer, as ulp_info or as
+         * an association's AF_CONN address, and neither onSctpOutboundPacket
+         * nor onSctpInboundPacket can be called with it. Usually that is
+         * inside usrsctp_close above (SO_LINGER is zero, so close aborts), and
+         * the flag is already set. When something still held the endpoint, it
+         * comes a few timer runs later from usrsctp's kill timers.
+         *
+         * This replaces upstream's wait of up to 2 s for onSctpOutboundPacket
+         * to see a packet after shutdown. A packet seen says nothing about
+         * deferred frees, and when the association was already gone, as after
+         * a browser's ABORT, no packet ever came, so teardown took the full
+         * 2 s.
+         *
+         * If usrsctp does not confirm the free, it may still reach this
+         * session, so it is leaked, address registration included, rather
+         * than freed. */
+        if (!pSctpSession->freeCallbackSet) {
+            DLOGE("SCTP session closed with no free callback registered; leaking it, %u bytes, as usrsctp may still reach it",
+                  (UINT32) SIZEOF(SctpSession));
+            *ppSctpSession = NULL;
+            CHK(FALSE, STATUS_INVALID_OPERATION);
+        }
+        if (!gSctpTimerRunning) {
+            /* A deferred free completes only on a kill timer, so with no timer
+             * thread it never will: no point waiting. */
+            if (!sctpEndpointFreed(pSctpSession)) {
+                DLOGE("SCTP endpoint not freed at close and the sctp timer thread is not running, so it never will be; leaking the "
+                      "session, %u bytes",
+                      (UINT32) SIZEOF(SctpSession));
+                *ppSctpSession = NULL;
+                CHK(FALSE, STATUS_INVALID_OPERATION);
+            }
+        } else if (!sctpWaitFor(sctpEndpointFreed, pSctpSession, SCTP_ENDPOINT_FREE_TIMEOUT)) {
+            DLOGE("SCTP endpoint not freed by usrsctp within SCTP_ENDPOINT_FREE_TIMEOUT of close; leaking the session, %u bytes, "
+                  "rather than freeing memory usrsctp may still reach",
+                  (UINT32) SIZEOF(SctpSession));
+            *ppSctpSession = NULL;
+            CHK(FALSE, STATUS_OPERATION_TIMED_OUT);
+        }
     }
 
-    shutdownTimeout = GETTIME() + DEFAULT_SCTP_SHUTDOWN_TIMEOUT;
-    while (ATOMIC_LOAD(&pSctpSession->shutdownStatus) != SCTP_SESSION_SHUTDOWN_COMPLETED && GETTIME() < shutdownTimeout) {
-        THREAD_SLEEP(DEFAULT_USRSCTP_TEARDOWN_POLLING_INTERVAL);
+    /* The address last, after the endpoint is freed, the order libwebrtc
+     * uses (SctpTransport::CloseSctpSocket).
+     * Deregistering queues address-change work, and the ADDR_WQ timer then
+     * starts usrsctp's iterator thread walking every endpoint. A walk that
+     * overlapped an endpoint being freed unlocked a lock in freed memory:
+     * core 0 spinning in sctp_iterator_work until the interrupt watchdog reset
+     * the device, seen on an ESP32-S3 when one of two viewers went quiet and
+     * its session was closed (2026-12-13). This session's endpoint is already
+     * gone, and gSctpTeardownLock is held until the walk is over, so no other
+     * session's close can overlap it either.
+     *
+     * No walk to wait for when the address was never registered (setup
+     * failed first), or when there is no timer thread to start one; then
+     * usrsctp_address_work_pending stays set, but nothing walks. A walk that
+     * outlives SCTP_ADDRESS_WORK_TIMEOUT does not reach this session (it only
+     * uses the address as a key), so the session is still freed. */
+    MUTEX_LOCK(gSctpEventLock);
+    closing = gSctpClosingEndpoints;
+    MUTEX_UNLOCK(gSctpEventLock);
+    if (closing != 0) {
+        /* An earlier session's endpoint is still being freed, outside this
+         * lock, so a walk started now could overlap that free. Leave the
+         * address registered instead: a small entry in usrsctp's address
+         * table, keyed by a pointer nothing will dereference. */
+        if (!gSctpDeregisterSkipLogged) {
+            DLOGE("%u SCTP endpoints still awaiting usrsctp's free; leaving SCTP addresses registered while any is outstanding "
+                  "(logged once)",
+                  closing);
+            gSctpDeregisterSkipLogged = TRUE;
+        }
+    } else {
+        usrsctp_deregister_address(pSctpSession);
+        if (gSctpTimerRunning && !sctpWaitFor(sctpAddressWorkDone, NULL, SCTP_ADDRESS_WORK_TIMEOUT)) {
+            DLOGE("usrsctp address-change walk not finished within SCTP_ADDRESS_WORK_TIMEOUT of deregistering; the next SCTP "
+                  "teardown may overlap it");
+        }
     }
-
-    /* The address last, after the socket is closed and its shutdown seen
-     * through, the order libwebrtc uses (SctpTransport::CloseSctpSocket).
-     * Deregistering starts usrsctp's iterator thread walking every endpoint;
-     * done first, as it was, the iterator could still be walking while
-     * usrsctp_close freed this session's endpoint, and unlock a lock in freed
-     * memory: core 0 spinning in sctp_iterator_work until the interrupt
-     * watchdog reset the device, seen on an ESP32-S3 when one of two viewers
-     * went quiet and its session was closed (2026-12-13). */
-    usrsctp_deregister_address(pSctpSession);
 
     SAFE_MEMFREE(*ppSctpSession);
 
     *ppSctpSession = NULL;
 
 CleanUp:
+    if (teardownLocked) {
+        MUTEX_UNLOCK(gSctpTeardownLock);
+    }
 
     LEAVES();
     return retStatus;

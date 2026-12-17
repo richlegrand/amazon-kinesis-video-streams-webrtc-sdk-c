@@ -95,7 +95,19 @@ extern "C" {
 #define SCTP_SESSION_SHUTDOWN_INITIATED 1
 #define SCTP_SESSION_SHUTDOWN_COMPLETED 2
 
-#define DEFAULT_SCTP_SHUTDOWN_TIMEOUT 2 * HUNDREDS_OF_NANOS_IN_A_SECOND
+/* Safety net for freeSctpSession's wait on usrsctp's free callback, which
+ * normally arrives inside usrsctp_close or within a few kill-timer runs (tens
+ * of ms). Expiring means usrsctp still holds the endpoint; the session is then
+ * leaked and logged, not freed. */
+#define SCTP_ENDPOINT_FREE_TIMEOUT (5 * HUNDREDS_OF_NANOS_IN_A_SECOND)
+
+/* Safety net for freeSctpSession's wait on the address-change walk its
+ * deregister starts, which normally ends within a timer run or two. */
+#define SCTP_ADDRESS_WORK_TIMEOUT (5 * HUNDREDS_OF_NANOS_IN_A_SECOND)
+
+/* How long deinitSctpSession keeps driving timers for endpoints and address
+ * work to drain before giving up with a log. */
+#define SCTP_DEINIT_DRAIN_TIMEOUT (5 * HUNDREDS_OF_NANOS_IN_A_SECOND)
 
 #define DEFAULT_USRSCTP_TEARDOWN_POLLING_INTERVAL (10 * HUNDREDS_OF_NANOS_IN_A_MILLISECOND)
 
@@ -140,6 +152,12 @@ typedef struct {
 typedef struct {
     volatile SIZE_T shutdownStatus;
     struct socket* socket;
+    /* usrsctp_set_free_callback is registered, and its callback has run
+     * (written under gSctpEventLock in Sctp.c). */
+    BOOL freeCallbackSet;
+    BOOL endpointFreed;
+    /* freeSctpSession has counted this endpoint in gSctpClosingEndpoints. */
+    BOOL closeStarted;
     BYTE packet[SCTP_MAX_ALLOWABLE_PACKET_LENGTH];
     UINT32 packetSize;
     SctpSessionCallbacks sctpSessionCallbacks;
