@@ -99,7 +99,13 @@ static UINT32 sctpAckWaitMs(PSctpSession s)
     if (!s->ackSeen || !TSN_GT(s->ackSentHigh, s->ackCum)) {
         return 0;
     }
-    return nowMs() - s->ackProgressMs;
+    /* The send and receive paths update these without a lock, so a SACK can
+     * move ackProgressMs past the moment read here. Read it before the
+     * clock, and count a progress time in the future as no wait at all,
+     * rather than letting it wrap to 49 days. */
+    UINT32 at = s->ackProgressMs;
+    INT32 wait = (INT32) (nowMs() - at);
+    return wait > 0 ? (UINT32) wait : 0;
 }
 
 /* The packet holding the first unacknowledged TSN, from the recent ones. */
